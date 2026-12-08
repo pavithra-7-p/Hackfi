@@ -63,6 +63,62 @@ function normalizeEvent(raw) {
   };
 }
 
+// Additive Tamil Nadu & India sync — leaves existing global records untouched
+async function syncTamilNaduAndIndiaAdditive() {
+  const queries = ["india", "tamil nadu", "chennai", "coimbatore"];
+  const seen = new Set();
+  const batch = db.batch();
+  let added = 0;
+
+  for (const q of queries) {
+    try {
+      const response = await axios.get(
+        `https://devpost.com/api/hackathons?search=${encodeURIComponent(q)}&status[]=upcoming&status[]=open`,
+        { headers: { "User-Agent": "Mozilla/5.0" } }
+      );
+      const list = response.data?.hackathons || [];
+
+      for (const rawItem of list) {
+        if (!rawItem.id || seen.has(rawItem.id)) continue;
+        seen.add(rawItem.id);
+
+        const { docId, data } = normalizeEvent({
+          ...rawItem,
+          is_international: false,
+        });
+
+        const additiveDocId = `tn-in-${docId}`;
+        const docRef = db.collection("hackathons").doc(additiveDocId);
+        const isTnQuery = q === "tamil nadu" || q === "chennai" || q === "coimbatore";
+
+        batch.set(
+          docRef,
+          {
+            ...data,
+            isInternational: false,
+            tags: Array.from(
+              new Set([
+                ...(data.tags || []),
+                "India",
+                ...(isTnQuery ? ["Tamil Nadu"] : []),
+              ])
+            ),
+          },
+          { merge: true }
+        );
+        added++;
+      }
+    } catch (qErr) {
+      console.warn(`Skipping query "${q}":`, qErr.message);
+    }
+  }
+
+  if (added > 0) {
+    await batch.commit();
+  }
+  console.log(`✔ Additive TN & India sync complete: ${added} events.`);
+}
+
 async function runAutoSync() {
   console.log("==> Running Autonomous Daily Hackathon Ingestion...");
 
@@ -75,21 +131,23 @@ async function runAutoSync() {
     const hackathonsList = response.data?.hackathons || [];
     console.log(`Fetched ${hackathonsList.length} live hackathons.`);
 
-    if (hackathonsList.length === 0) {
-      console.log("No new hackathons found in today's scrape.");
-      return;
+    if (hackathonsList.length > 0) {
+      const batch = db.batch();
+
+      hackathonsList.slice(0, 15).forEach((rawItem) => {
+        const { docId, data } = normalizeEvent(rawItem);
+        const docRef = db.collection("hackathons").doc(docId);
+        batch.set(docRef, data, { merge: true });
+      });
+
+      await batch.commit();
+      console.log("✔ Daily global sync finished successfully.");
+    } else {
+      console.log("No new global hackathons found in today's scrape.");
     }
 
-    const batch = db.batch();
-
-    hackathonsList.slice(0, 15).forEach((rawItem) => {
-      const { docId, data } = normalizeEvent(rawItem);
-      const docRef = db.collection("hackathons").doc(docId);
-      batch.set(docRef, data, { merge: true });
-    });
-
-    await batch.commit();
-    console.log("✔ Daily sync finished successfully. Firestore is fully updated!");
+    await syncTamilNaduAndIndiaAdditive();
+    console.log("✔ All sync tasks complete. Firestore is fully updated!");
   } catch (err) {
     console.error("Sync error:", err.message);
     process.exit(1);
