@@ -4,6 +4,12 @@ on:
   schedule:
     # Runs automatically every midnight at 00:00 IST (18:30 UTC)
     - cron: '30 18 * * *'
+  push:
+    branches:
+      - main
+    paths:
+      - 'Hiring_Hackathons_Corrected.xlsx'
+      - 'scripts/sync_hackathons.js'
   workflow_dispatch:
 
 jobs:
@@ -19,9 +25,10 @@ jobs:
           node-version: 20
 
       - name: Install Dependencies
-        run: npm install firebase-admin axios
+        run: npm install firebase-admin axios xlsx
 
       - name: Execute Daily Sync
         env:
           FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: node scripts/sync_hackathons.js
