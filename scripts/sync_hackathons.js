@@ -178,6 +178,7 @@ function classifyRounds(rounds, isAnnounced, todayIso) {
 }
 
 async function callGeminiWithFallback(prompt, apiKey) {
+  const cleanKey = String(apiKey || "").trim();
   const candidates = [
     { version: "v1beta", model: "gemini-2.5-flash" },
     { version: "v1beta", model: "gemini-3.5-flash" },
@@ -187,7 +188,14 @@ async function callGeminiWithFallback(prompt, apiKey) {
   let lastErr = null;
 
   for (const { version, model } of candidates) {
-    const endpoint = `https://generativelanguage.googleapis.com/${version}/models/${model}:generateContent?key=${apiKey}`;
+    const endpoint =
+      "https://generativelanguage.googleapis.com/" +
+      version +
+      "/models/" +
+      model +
+      ":generateContent?key=" +
+      encodeURIComponent(cleanKey);
+
     try {
       const res = await axios.post(
         endpoint,
@@ -450,10 +458,14 @@ async function syncTamilNaduAndIndiaAdditive() {
 
   for (const q of queries) {
     try {
-      const response = await axios.get(
-        `[https://devpost.com/api/hackathons?search=$](https://devpost.com/api/hackathons?search=$){encodeURIComponent(q)}&status[]=upcoming&status[]=open`,
-        { headers: { "User-Agent": "Mozilla/5.0" } }
-      );
+      const url =
+        "[https://devpost.com/api/hackathons?search=](https://devpost.com/api/hackathons?search=)" +
+        encodeURIComponent(q) +
+        "&status[]=upcoming&status[]=open";
+      const response = await axios.get(url, {
+        headers: { "User-Agent": "Mozilla/5.0" },
+        timeout: 20000,
+      });
       const list = response.data?.hackathons || [];
 
       for (const rawItem of list) {
@@ -502,10 +514,12 @@ async function runAutoSync() {
   console.log("==> Running Autonomous Daily Hackathon Ingestion...");
 
   try {
-    const response = await axios.get(
-      "[https://devpost.com/api/hackathons?challenge_type](https://devpost.com/api/hackathons?challenge_type)[]=online&status[]=upcoming&status[]=open",
-      { headers: { "User-Agent": "Mozilla/5.0" } }
-    );
+    const globalUrl =
+      "[https://devpost.com/api/hackathons?challenge_type](https://devpost.com/api/hackathons?challenge_type)[]=online&status[]=upcoming&status[]=open";
+    const response = await axios.get(globalUrl, {
+      headers: { "User-Agent": "Mozilla/5.0" },
+      timeout: 20000,
+    });
 
     const hackathonsList = response.data?.hackathons || [];
     console.log(`Fetched ${hackathonsList.length} live hackathons.`);
@@ -522,7 +536,11 @@ async function runAutoSync() {
       await batch.commit();
       console.log("✔ Daily global sync finished successfully.");
     }
+  } catch (devpostErr) {
+    console.warn("Devpost global sync warning:", devpostErr.message);
+  }
 
+  try {
     await syncTamilNaduAndIndiaAdditive();
     await syncExcelHiringHackathons();
     console.log("✔ All sync tasks complete. Firestore is fully updated!");
