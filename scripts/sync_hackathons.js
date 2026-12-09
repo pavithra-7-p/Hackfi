@@ -1,180 +1,42 @@
-const fs = require("fs");
-const path = require("path");
-const crypto = require("crypto");
-const admin = require("firebase-admin");
-const axios = require("axios");
-const XLSX = require("xlsx");
-
-const serviceAccount = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT);
-
-admin.initializeApp({
-  credential: admin.credential.cert(serviceAccount),
-});
-
-const db = admin.firestore();
-
-function cleanHtml(text) {
-  if (!text) return "";
-  return text.replace(/<[^>]*>/g, "").replace(/\s+/g, " ").trim();
-}
-
-function resolveLocationLabel(raw, mode) {
-  const rawLoc = (
-    raw.displayed_location?.location ||
-    raw.location ||
-    ""
-  ).trim();
-
-  if (mode === "ONLINE") {
-    return rawLoc && rawLoc.toLowerCase() !== "online" ? rawLoc : "Online";
-  }
-
-  if (rawLoc && !/^online$/i.test(rawLoc) && !/^offline$/i.test(rawLoc)) {
-    return rawLoc;
-  }
-
-  const combined = [
-    raw.title || raw.name || "",
-    raw.organization_name || raw.organizer || "",
-    ...(raw.themes?.map((t) => t.name) || raw.tags || []),
-  ]
-    .join(" ")
-    .toLowerCase();
-
-  const cityMap = [
-    [/\b(new\s*delhi|delhi\s*ncr|delhi|interloop)\b/i, "Delhi NCR, India"],
-    [/\b(chennai|semmancheri|sathyabama|iit\s*madras|vit\s*chennai|srm|tambaram)\b/i, "Chennai, Tamil Nadu"],
-    [/\b(coimbatore|psg|amrita\s*coimbatore)\b/i, "Coimbatore, Tamil Nadu"],
-    [/\b(madurai)\b/i, "Madurai, Tamil Nadu"],
-    [/\b(trichy|tiruchirappalli|nit\s*trichy)\b/i, "Trichy, Tamil Nadu"],
-    [/\b(vellore|vit\s*vellore)\b/i, "Vellore, Tamil Nadu"],
-    [/\b(tamil\s*nadu)\b/i, "Tamil Nadu, India"],
-    [/\b(bengaluru|bangalore|iisc|jain\s*univer[si]+ty)\b/i, "Bengaluru, India"],
-    [/\b(mumbai|iit\s*bombay)\b/i, "Mumbai, India"],
-    [/\b(pune)\b/i, "Pune, India"],
-    [/\b(hyderabad|iiit\s*hyderabad)\b/i, "Hyderabad, India"],
-    [/\b(kolkata)\b/i, "Kolkata, India"],
-    [/\b(noida|gurgaon|gurugram)\b/i, "Delhi NCR, India"],
-    [/\b(india)\b/i, "India"],
+async function callGeminiWithFallback(prompt, apiKey) {
+  const candidates = [
+    { version: "v1beta", model: "gemini-2.5-flash" },
+    { version: "v1beta", model: "gemini-3.5-flash" },
+    { version: "v1beta", model: "gemini-3.1-flash-lite" },
   ];
 
-  for (const [pattern, label] of cityMap) {
-    if (pattern.test(combined)) {
-      return label;
-    }
-  }
+  let lastErr = null;
 
-  return raw.is_international === false ? "India" : "Global";
-}
+  for (const { version, model } of candidates) {
+    const endpoint = `https://generativelanguage.googleapis.com/${version}/models/${model}:generateContent?key=${apiKey}`;
+    try {
+      const res = await axios.post(
+        endpoint,
+        {
+          contents: [{ parts: [{ text: prompt }] }],
+          tools: [{ google_search: {} }],
+          generationConfig: {
+            responseMimeType: "application/json",
+            temperature: 0.1,
+          },
+        },
+        { timeout: 30000 }
+      );
+      return res.data?.candidates?.[0]?.content?.parts?.[0]?.text || "{}";
+    } catch (err) {
+      const status = err.response?.status;
+      const apiMsg =
+        err.response?.data?.error?.message || err.message || "Unknown error";
+      lastErr = new Error(`[${model} / ${status || "ERR"}] ${apiMsg}`);
 
-function normalizeEvent(raw) {
-  const title = raw.title || raw.name || "Collegiate Innovation Challenge";
-  const docId = title.toLowerCase().replace(/[^a-z0-9]/g, "-").slice(0, 50);
-
-  let cleanPrize = cleanHtml(raw.prize_amount || raw.prize);
-  if (!cleanPrize) {
-    cleanPrize = "Cash Prizes & Merit Certificates";
-  }
-
-  let targetUrl = raw.url || raw.siteUrl || "https://devpost.com/hackathons";
-  if (targetUrl && !targetUrl.startsWith("http")) {
-    targetUrl = `https://${targetUrl}`;
-  }
-
-  const deadlineDate = raw.submission_period_dates || raw.deadline;
-  let parsedDeadline = deadlineDate
-    ? new Date(deadlineDate)
-    : new Date(Date.now() + 20 * 24 * 60 * 60 * 1000);
-  if (isNaN(parsedDeadline.getTime()) || parsedDeadline < new Date()) {
-    parsedDeadline = new Date(Date.now() + 25 * 24 * 60 * 60 * 1000);
-  }
-
-  const mode = (raw.displayed_location?.location || raw.mode || "ONLINE")
-    .toUpperCase()
-    .includes("ONLINE")
-    ? "ONLINE"
-    : "OFFLINE";
-
-  const baseOrganizer =
-    raw.organization_name || raw.organizer || "Collegiate Partner";
-  const locationLabel = resolveLocationLabel(raw, mode);
-
-  const organizerWithPlace =
-    mode === "OFFLINE" &&
-    locationLabel &&
-    !baseOrganizer.toLowerCase().includes(locationLabel.split(",")[0].toLowerCase())
-      ? `${baseOrganizer} (${locationLabel})`
-      : baseOrganizer;
-
-  return {
-    docId,
-    data: {
-      title,
-      organizer: organizerWithPlace,
-      location: locationLabel,
-      mode,
-      prize: cleanPrize,
-      prizeValue: parseInt(cleanPrize.replace(/[^0-9]/g, "")) || 50000,
-      deadline: admin.firestore.Timestamp.fromDate(parsedDeadline),
-      startDate: admin.firestore.Timestamp.fromDate(new Date()),
-      isInternational: Boolean(raw.is_international ?? true),
-      isRecurring: false,
-      tags:
-        raw.themes?.map((t) => t.name) ||
-        raw.tags || ["Coding", "AI/ML", "Innovation"],
-      siteUrl: targetUrl,
-      url: targetUrl,
-      registrationUrl: targetUrl,
-      link: targetUrl,
-      posterUrl:
-        raw.thumbnail_url ||
-        raw.posterUrl ||
-        "https://images.unsplash.com/photo-1504384308090-c894fdcc538d?auto=format&fit=crop&w=800&q=80",
-      lastSyncedAt: admin.firestore.FieldValue.serverTimestamp(),
-    },
-  };
-}
-
-function classifyRounds(rounds, isAnnounced, todayIso) {
-  const list = Array.isArray(rounds) ? rounds : [];
-  const classified = list.map((r) => {
-    const startDate = r.startDate || null;
-    const endDate = r.endDate || startDate;
-    let status = "expected";
-
-    if (isAnnounced && startDate) {
-      if (endDate && todayIso > endDate) {
-        status = "passed";
-      } else if (startDate <= todayIso && (!endDate || todayIso <= endDate)) {
-        status = "ongoing";
-      } else {
-        status = "upcoming";
+      // Only try next model on 404 / model-not-found; surface auth/quota errors immediately
+      if (status !== 404) {
+        throw lastErr;
       }
     }
-
-    return {
-      name: r.name || "Stage",
-      startDate: isAnnounced ? startDate : null,
-      endDate: isAnnounced ? endDate : null,
-      details: r.details || "",
-      status,
-    };
-  });
-
-  let overallStatus = "not_announced";
-  if (isAnnounced) {
-    if (classified.some((r) => r.status === "ongoing")) {
-      overallStatus = "ongoing";
-    } else if (classified.some((r) => r.status === "upcoming")) {
-      overallStatus = "upcoming";
-    } else if (classified.length > 0 && classified.every((r) => r.status === "passed")) {
-      overallStatus = "passed";
-    } else {
-      overallStatus = "announced";
-    }
   }
 
-  return { classified, overallStatus };
+  throw lastErr || new Error("No Gemini model endpoint returned a valid response.");
 }
 
 async function verifyHiringHackathonLive(xlRow, historicalRounds, todayIso) {
@@ -222,22 +84,13 @@ Return ONLY valid JSON:
 }
 `;
 
-  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${apiKey}`;
-  const res = await axios.post(
-    endpoint,
-    {
-      contents: [{ parts: [{ text: prompt }] }],
-      tools: [{ google_search: {} }],
-      generationConfig: {
-        responseMimeType: "application/json",
-        temperature: 0.1,
-      },
-    },
-    { timeout: 30000 }
-  );
-
-  const rawText = res.data?.candidates?.[0]?.content?.parts?.[0]?.text || "{}";
-  return JSON.parse(rawText);
+  const rawText = await callGeminiWithFallback(prompt, apiKey);
+  const cleaned = rawText
+    .replace(/^```json\s*/i, "")
+    .replace(/^```\s*/i, "")
+    .replace(/\s*```$/i, "")
+    .trim();
+  return JSON.parse(cleaned);
 }
 
 async function syncExcelHiringHackathons() {
@@ -259,7 +112,6 @@ async function syncExcelHiringHackathons() {
     return;
   }
 
-  // Detect the real header row (handles sheets where row 1 is a banner title)
   let headerRowIdx = 0;
   for (let i = 0; i < Math.min(matrix.length, 5); i++) {
     const nonEmptyCount = matrix[i].filter((cell) => String(cell).trim() !== "").length;
@@ -287,136 +139,123 @@ async function syncExcelHiringHackathons() {
       }
     });
 
-    // Match exact keys first, then flexible header names like "Hackathon Name" or "Event Title"
-    let rawTitle = String(
-      normalizedKeys.name ||
+    const rawTitle = String(
+      normalizedKeys.event ||
+        normalizedKeys.name ||
         normalizedKeys.hackathon ||
         normalizedKeys.title ||
-        normalizedKeys["hackathon name"] ||
-        normalizedKeys["event name"] ||
-        normalizedKeys["program name"] ||
-        normalizedKeys["challenge name"] ||
         ""
     ).trim();
 
-    if (!rawTitle) {
-      const titleEntry = Object.entries(normalizedKeys).find(
-        ([k, v]) =>
-          /(hackathon|event|program|challenge|title|name)/i.test(k) &&
-          !/organizer|company|location|url|link|date|status/i.test(k) &&
-          String(v).trim() !== ""
-      );
-      if (titleEntry) {
-        rawTitle = String(titleEntry[1]).trim();
-      }
-    }
-
     if (!rawTitle) continue;
 
-    const hashId = crypto
-      .createHash("sha256")
-      .update(rawTitle.toLowerCase())
-      .digest("hex")
-      .slice(0, 16);
-    const docId = `hiring-${hashId}`;
+    try {
+      const hashId = crypto
+        .createHash("sha256")
+        .update(rawTitle.toLowerCase())
+        .digest("hex")
+        .slice(0, 16);
+      const docId = `hiring-${hashId}`;
 
-    const histSnap = await db.collection("hackathon_history").doc(docId).get();
-    const historicalRounds = histSnap.exists
-      ? histSnap.data().rounds || []
-      : [];
+      const histSnap = await db.collection("hackathon_history").doc(docId).get();
+      const historicalRounds = histSnap.exists
+        ? histSnap.data().rounds || []
+        : [];
 
-    const extracted = await verifyHiringHackathonLive(
-      normalizedKeys,
-      historicalRounds,
-      todayIso
-    );
-    const isAnnounced = Boolean(extracted.isOfficiallyAnnounced);
-    const { classified: rounds, overallStatus } = classifyRounds(
-      extracted.rounds,
-      isAnnounced,
-      todayIso
-    );
-
-    const organizerEntry = Object.entries(normalizedKeys).find(([k]) =>
-      /(organizer|company|host|organization)/i.test(k)
-    );
-    const urlEntry = Object.entries(normalizedKeys).find(([k]) =>
-      /(url|link|website|portal|registration)/i.test(k)
-    );
-
-    const officialUrl =
-      extracted.officialRegistrationUrl ||
-      (urlEntry ? String(urlEntry[1]).trim() : "") ||
-      "";
-
-    const activeRound = rounds.find(
-      (r) => r.status === "ongoing" || r.status === "upcoming"
-    );
-    const fallbackDeadline = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000);
-    const targetDeadline =
-      isAnnounced && activeRound?.endDate
-        ? new Date(activeRound.endDate)
-        : fallbackDeadline;
-
-    const docData = {
-      title: extracted.title || rawTitle,
-      organizer:
-        extracted.organizer ||
-        (organizerEntry ? String(organizerEntry[1]).trim() : ""),
-      category: "Hiring Hackathon",
-      isHiringHackathon: true,
-      announcementStatus: isAnnounced ? "announced" : "not_announced",
-      overallStatus,
-      registrationOpen: Boolean(extracted.registrationOpen) && isAnnounced,
-      possibleDateWindow:
-        extracted.possibleDateWindow || "Dates not yet announced",
-      eligibility: extracted.eligibility || "",
-      hiringOutcome: extracted.hiringOutcome || "",
-      highlights: Array.isArray(extracted.highlights)
-        ? extracted.highlights
-        : [],
-      rounds,
-      location: "India / Online",
-      mode: "ONLINE",
-      prize: extracted.hiringOutcome || "Full-Time Hiring / PPO Opportunity",
-      prizeValue: 100000,
-      deadline: admin.firestore.Timestamp.fromDate(
-        isNaN(targetDeadline.getTime()) ? fallbackDeadline : targetDeadline
-      ),
-      startDate: admin.firestore.Timestamp.fromDate(new Date()),
-      isInternational: false,
-      isRecurring: true,
-      tags: Array.from(
-        new Set([
-          "Hiring Hackathon",
-          "India",
-          isAnnounced ? "Officially Announced" : "Expected Soon",
-        ])
-      ),
-      siteUrl: officialUrl,
-      url: officialUrl,
-      registrationUrl: officialUrl,
-      link: officialUrl,
-      posterUrl:
-        "https://images.unsplash.com/photo-1517694712202-14dd9538aa97?auto=format&fit=crop&w=800&q=80",
-      lastSyncedAt: admin.firestore.FieldValue.serverTimestamp(),
-    };
-
-    batch.set(db.collection("hackathons").doc(docId), docData, { merge: true });
-
-    if (isAnnounced && rounds.length > 0) {
-      batch.set(
-        db.collection("hackathon_history").doc(docId),
-        {
-          title: docData.title,
-          rounds,
-          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
-        },
-        { merge: true }
+      const extracted = await verifyHiringHackathonLive(
+        normalizedKeys,
+        historicalRounds,
+        todayIso
       );
-    }
+      const isAnnounced = Boolean(extracted.isOfficiallyAnnounced);
+      const { classified: rounds, overallStatus } = classifyRounds(
+        extracted.rounds,
+        isAnnounced,
+        todayIso
+      );
 
-    syncedCount++;
+      const officialUrl =
+        extracted.officialRegistrationUrl ||
+        String(
+          normalizedKeys["where to register"] ||
+            normalizedKeys["official site"] ||
+            ""
+        ).trim();
+
+      const activeRound = rounds.find(
+        (r) => r.status === "ongoing" || r.status === "upcoming"
+      );
+      const fallbackDeadline = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000);
+      const targetDeadline =
+        isAnnounced && activeRound?.endDate
+          ? new Date(activeRound.endDate)
+          : fallbackDeadline;
+
+      const docData = {
+        title: extracted.title || rawTitle,
+        organizer:
+          extracted.organizer ||
+          String(normalizedKeys.domain || "").trim() ||
+          rawTitle,
+        category: "Hiring Hackathon",
+        isHiringHackathon: true,
+        announcementStatus: isAnnounced ? "announced" : "not_announced",
+        overallStatus,
+        registrationOpen: Boolean(extracted.registrationOpen) && isAnnounced,
+        possibleDateWindow:
+          extracted.possibleDateWindow ||
+          String(normalizedKeys["possible month(s) it happens"] || "").trim() ||
+          "Dates not yet announced",
+        eligibility: extracted.eligibility || "",
+        hiringOutcome: extracted.hiringOutcome || "",
+        highlights: Array.isArray(extracted.highlights)
+          ? extracted.highlights
+          : [],
+        rounds,
+        location: "India / Online",
+        mode: "ONLINE",
+        prize: extracted.hiringOutcome || "Full-Time Hiring / PPO Opportunity",
+        prizeValue: 100000,
+        deadline: admin.firestore.Timestamp.fromDate(
+          isNaN(targetDeadline.getTime()) ? fallbackDeadline : targetDeadline
+        ),
+        startDate: admin.firestore.Timestamp.fromDate(new Date()),
+        isInternational: false,
+        isRecurring: true,
+        tags: Array.from(
+          new Set([
+            "Hiring Hackathon",
+            "India",
+            isAnnounced ? "Officially Announced" : "Expected Soon",
+          ])
+        ),
+        siteUrl: officialUrl,
+        url: officialUrl,
+        registrationUrl: officialUrl,
+        link: officialUrl,
+        posterUrl:
+          "[https://images.unsplash.com/photo-1517694712202-14dd9538aa97?auto=format&fit=crop&w=800&q=80](https://images.unsplash.com/photo-1517694712202-14dd9538aa97?auto=format&fit=crop&w=800&q=80)",
+        lastSyncedAt: admin.firestore.FieldValue.serverTimestamp(),
+      };
+
+      batch.set(db.collection("hackathons").doc(docId), docData, { merge: true });
+
+      if (isAnnounced && rounds.length > 0) {
+        batch.set(
+          db.collection("hackathon_history").doc(docId),
+          {
+            title: docData.title,
+            rounds,
+            updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+          },
+          { merge: true }
+        );
+      }
+
+      syncedCount++;
+    } catch (rowErr) {
+      console.warn(`Skipping row "${rawTitle}": ${rowErr.message}`);
+    }
   }
 
   if (syncedCount > 0) {
@@ -424,95 +263,3 @@ async function syncExcelHiringHackathons() {
   }
   console.log(`✔ Synced ${syncedCount} Excel hiring hackathons to Firestore.`);
 }
-
-async function syncTamilNaduAndIndiaAdditive() {
-  const queries = ["india", "tamil nadu", "chennai", "coimbatore"];
-  const seen = new Set();
-  const batch = db.batch();
-  let added = 0;
-
-  for (const q of queries) {
-    try {
-      const response = await axios.get(
-        `https://devpost.com/api/hackathons?search=${encodeURIComponent(q)}&status[]=upcoming&status[]=open`,
-        { headers: { "User-Agent": "Mozilla/5.0" } }
-      );
-      const list = response.data?.hackathons || [];
-
-      for (const rawItem of list) {
-        if (!rawItem.id || seen.has(rawItem.id)) continue;
-        seen.add(rawItem.id);
-
-        const { docId, data } = normalizeEvent({
-          ...rawItem,
-          is_international: false,
-        });
-
-        const additiveDocId = `tn-in-${docId}`;
-        const docRef = db.collection("hackathons").doc(additiveDocId);
-        const isTnQuery =
-          q === "tamil nadu" || q === "chennai" || q === "coimbatore";
-
-        batch.set(
-          docRef,
-          {
-            ...data,
-            isInternational: false,
-            tags: Array.from(
-              new Set([
-                ...(data.tags || []),
-                "India",
-                ...(isTnQuery ? ["Tamil Nadu"] : []),
-              ])
-            ),
-          },
-          { merge: true }
-        );
-        added++;
-      }
-    } catch (qErr) {
-      console.warn(`Skipping query "${q}":`, qErr.message);
-    }
-  }
-
-  if (added > 0) {
-    await batch.commit();
-  }
-  console.log(`✔ Additive TN & India sync complete: ${added} events.`);
-}
-
-async function runAutoSync() {
-  console.log("==> Running Autonomous Daily Hackathon Ingestion...");
-
-  try {
-    const response = await axios.get(
-      "https://devpost.com/api/hackathons?challenge_type[]=online&status[]=upcoming&status[]=open",
-      { headers: { "User-Agent": "Mozilla/5.0" } }
-    );
-
-    const hackathonsList = response.data?.hackathons || [];
-    console.log(`Fetched ${hackathonsList.length} live hackathons.`);
-
-    if (hackathonsList.length > 0) {
-      const batch = db.batch();
-
-      hackathonsList.slice(0, 15).forEach((rawItem) => {
-        const { docId, data } = normalizeEvent(rawItem);
-        const docRef = db.collection("hackathons").doc(docId);
-        batch.set(docRef, data, { merge: true });
-      });
-
-      await batch.commit();
-      console.log("✔ Daily global sync finished successfully.");
-    }
-
-    await syncTamilNaduAndIndiaAdditive();
-    await syncExcelHiringHackathons();
-    console.log("✔ All sync tasks complete. Firestore is fully updated!");
-  } catch (err) {
-    console.error("Sync error:", err.message);
-    process.exit(1);
-  }
-}
-
-runAutoSync();
