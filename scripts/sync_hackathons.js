@@ -1,7 +1,10 @@
+const fs = require("fs");
+const path = require("path");
+const crypto = require("crypto");
 const admin = require("firebase-admin");
 const axios = require("axios");
+const XLSX = require("xlsx");
 
-// Initialize Firebase Admin using the GitHub secret
 const serviceAccount = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT);
 
 admin.initializeApp({
@@ -10,13 +13,11 @@ admin.initializeApp({
 
 const db = admin.firestore();
 
-// Helper to strip all HTML tags from Devpost's prize strings
 function cleanHtml(text) {
   if (!text) return "";
   return text.replace(/<[^>]*>/g, "").replace(/\s+/g, " ").trim();
 }
 
-// Extract city / state / venue for offline events across India & global
 function resolveLocationLabel(raw, mode) {
   const rawLoc = (
     raw.displayed_location?.location ||
@@ -70,20 +71,17 @@ function normalizeEvent(raw) {
   const title = raw.title || raw.name || "Collegiate Innovation Challenge";
   const docId = title.toLowerCase().replace(/[^a-z0-9]/g, "-").slice(0, 50);
 
-  // Clean prize text from HTML
   let cleanPrize = cleanHtml(raw.prize_amount || raw.prize);
   if (!cleanPrize) {
     cleanPrize = "Cash Prizes & Merit Certificates";
   }
 
-  // Ensure absolute HTTPS URL
   let targetUrl = raw.url || raw.siteUrl || "https://devpost.com/hackathons";
   if (targetUrl && !targetUrl.startsWith("http")) {
     targetUrl = `https://${targetUrl}`;
   }
 
-  // Parse deadline safely
-  let deadlineDate = raw.submission_period_dates || raw.deadline;
+  const deadlineDate = raw.submission_period_dates || raw.deadline;
   let parsedDeadline = deadlineDate
     ? new Date(deadlineDate)
     : new Date(Date.now() + 20 * 24 * 60 * 60 * 1000);
@@ -101,7 +99,6 @@ function normalizeEvent(raw) {
     raw.organization_name || raw.organizer || "Collegiate Partner";
   const locationLabel = resolveLocationLabel(raw, mode);
 
-  // Append place to organizer on offline events so both Student & Mentor UIs show it automatically
   const organizerWithPlace =
     mode === "OFFLINE" &&
     locationLabel &&
@@ -112,10 +109,10 @@ function normalizeEvent(raw) {
   return {
     docId,
     data: {
-      title: title,
+      title,
       organizer: organizerWithPlace,
       location: locationLabel,
-      mode: mode,
+      mode,
       prize: cleanPrize,
       prizeValue: parseInt(cleanPrize.replace(/[^0-9]/g, "")) || 50000,
       deadline: admin.firestore.Timestamp.fromDate(parsedDeadline),
@@ -125,7 +122,6 @@ function normalizeEvent(raw) {
       tags:
         raw.themes?.map((t) => t.name) ||
         raw.tags || ["Coding", "AI/ML", "Innovation"],
-      // Populate all common field variations so Flutter finds the link regardless of field name
       siteUrl: targetUrl,
       url: targetUrl,
       registrationUrl: targetUrl,
@@ -139,7 +135,248 @@ function normalizeEvent(raw) {
   };
 }
 
-// Additive Tamil Nadu & India sync — leaves existing global records untouched
+function classifyRounds(rounds, isAnnounced, todayIso) {
+  const list = Array.isArray(rounds) ? rounds : [];
+  const classified = list.map((r) => {
+    const startDate = r.startDate || null;
+    const endDate = r.endDate || startDate;
+    let status = "expected";
+
+    if (isAnnounced && startDate) {
+      if (endDate && todayIso > endDate) {
+        status = "passed";
+      } else if (startDate <= todayIso && (!endDate || todayIso <= endDate)) {
+        status = "ongoing";
+      } else {
+        status = "upcoming";
+      }
+    }
+
+    return {
+      name: r.name || "Stage",
+      startDate: isAnnounced ? startDate : null,
+      endDate: isAnnounced ? endDate : null,
+      details: r.details || "",
+      status,
+    };
+  });
+
+  let overallStatus = "not_announced";
+  if (isAnnounced) {
+    if (classified.some((r) => r.status === "ongoing")) {
+      overallStatus = "ongoing";
+    } else if (classified.some((r) => r.status === "upcoming")) {
+      overallStatus = "upcoming";
+    } else if (classified.length > 0 && classified.every((r) => r.status === "passed")) {
+      overallStatus = "passed";
+    } else {
+      overallStatus = "announced";
+    }
+  }
+
+  return { classified, overallStatus };
+}
+
+async function verifyHiringHackathonLive(xlRow, historicalRounds, todayIso) {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey) {
+    throw new Error("GEMINI_API_KEY secret is not configured.");
+  }
+
+  const prompt = `
+Today's date is ${todayIso}.
+Check the live official website and official announcements for this hiring hackathon:
+Excel Row: ${JSON.stringify(xlRow)}
+Historical Cycle Rounds: ${JSON.stringify(historicalRounds)}
+
+Rules:
+1. Determine if the current or upcoming edition is OFFICIALLY ANNOUNCED on the official website.
+2. If OFFICIALLY ANNOUNCED:
+   - Set isOfficiallyAnnounced = true.
+   - Extract exact officialRegistrationUrl, registrationOpen (true/false), eligibility, hiringOutcome, and 3 to 5 key highlights.
+   - Extract all rounds with exact ISO dates (YYYY-MM-DD) and a concise description.
+3. If STILL NOT ANNOUNCED:
+   - Set isOfficiallyAnnounced = false.
+   - Estimate possibleDateWindow (e.g., "Expected: Oct – Nov 2026 (Possible)") from historical cycle dates or prior editions.
+   - Include expected stage names with null dates.
+
+Return ONLY valid JSON:
+{
+  "title": "string",
+  "organizer": "string",
+  "isOfficiallyAnnounced": true,
+  "officialRegistrationUrl": "string or null",
+  "registrationOpen": true,
+  "possibleDateWindow": "string",
+  "eligibility": "string",
+  "hiringOutcome": "string",
+  "highlights": ["string"],
+  "rounds": [
+    {
+      "name": "string",
+      "startDate": "YYYY-MM-DD or null",
+      "endDate": "YYYY-MM-DD or null",
+      "details": "string"
+    }
+  ]
+}
+`;
+
+  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${apiKey}`;
+  const res = await axios.post(
+    endpoint,
+    {
+      contents: [{ parts: [{ text: prompt }] }],
+      tools: [{ google_search: {} }],
+      generationConfig: {
+        responseMimeType: "application/json",
+        temperature: 0.1,
+      },
+    },
+    { timeout: 30000 }
+  );
+
+  const rawText = res.data?.candidates?.[0]?.content?.parts?.[0]?.text || "{}";
+  return JSON.parse(rawText);
+}
+
+async function syncExcelHiringHackathons() {
+  const excelPath =
+    process.env.HACKATHONS_EXCEL_PATH ||
+    path.join(__dirname, "..", "Hiring_Hackathons_Corrected.xlsx");
+
+  if (!fs.existsSync(excelPath)) {
+    console.log(`No Excel file found at ${excelPath}; skipping Excel hiring sync.`);
+    return;
+  }
+
+  const workbook = XLSX.readFile(excelPath);
+  const firstSheet = workbook.Sheets[workbook.SheetNames[0]];
+  const rows = XLSX.utils.sheet_to_json(firstSheet, { defval: "" });
+  const todayIso = new Date().toISOString().slice(0, 10);
+
+  console.log(`==> Reading ${rows.length} hiring hackathon rows from ${path.basename(excelPath)}...`);
+  const batch = db.batch();
+  let syncedCount = 0;
+
+  for (const row of rows) {
+    const normalizedKeys = {};
+    for (const [k, v] of Object.entries(row)) {
+      normalizedKeys[String(k).trim().toLowerCase()] = v;
+    }
+
+    const rawTitle = String(
+      normalizedKeys.name ||
+        normalizedKeys.hackathon ||
+        normalizedKeys.title ||
+        ""
+    ).trim();
+    if (!rawTitle) continue;
+
+    const hashId = crypto
+      .createHash("sha256")
+      .update(rawTitle.toLowerCase())
+      .digest("hex")
+      .slice(0, 16);
+    const docId = `hiring-${hashId}`;
+
+    const histSnap = await db.collection("hackathon_history").doc(docId).get();
+    const historicalRounds = histSnap.exists
+      ? histSnap.data().rounds || []
+      : [];
+
+    const extracted = await verifyHiringHackathonLive(
+      normalizedKeys,
+      historicalRounds,
+      todayIso
+    );
+    const isAnnounced = Boolean(extracted.isOfficiallyAnnounced);
+    const { classified: rounds, overallStatus } = classifyRounds(
+      extracted.rounds,
+      isAnnounced,
+      todayIso
+    );
+
+    const officialUrl =
+      extracted.officialRegistrationUrl ||
+      normalizedKeys.url ||
+      normalizedKeys.link ||
+      "";
+
+    const activeRound = rounds.find(
+      (r) => r.status === "ongoing" || r.status === "upcoming"
+    );
+    const fallbackDeadline = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000);
+    const targetDeadline =
+      isAnnounced && activeRound?.endDate
+        ? new Date(activeRound.endDate)
+        : fallbackDeadline;
+
+    const docData = {
+      title: extracted.title || rawTitle,
+      organizer: extracted.organizer || String(normalizedKeys.organizer || ""),
+      category: "Hiring Hackathon",
+      isHiringHackathon: true,
+      announcementStatus: isAnnounced ? "announced" : "not_announced",
+      overallStatus,
+      registrationOpen: Boolean(extracted.registrationOpen) && isAnnounced,
+      possibleDateWindow:
+        extracted.possibleDateWindow || "Dates not yet announced",
+      eligibility: extracted.eligibility || "",
+      hiringOutcome: extracted.hiringOutcome || "",
+      highlights: Array.isArray(extracted.highlights)
+        ? extracted.highlights
+        : [],
+      rounds,
+      location: "India / Online",
+      mode: "ONLINE",
+      prize: extracted.hiringOutcome || "Full-Time Hiring / PPO Opportunity",
+      prizeValue: 100000,
+      deadline: admin.firestore.Timestamp.fromDate(
+        isNaN(targetDeadline.getTime()) ? fallbackDeadline : targetDeadline
+      ),
+      startDate: admin.firestore.Timestamp.fromDate(new Date()),
+      isInternational: false,
+      isRecurring: true,
+      tags: Array.from(
+        new Set([
+          "Hiring Hackathon",
+          "India",
+          isAnnounced ? "Officially Announced" : "Expected Soon",
+        ])
+      ),
+      siteUrl: officialUrl,
+      url: officialUrl,
+      registrationUrl: officialUrl,
+      link: officialUrl,
+      posterUrl:
+        "https://images.unsplash.com/photo-1517694712202-14dd9538aa97?auto=format&fit=crop&w=800&q=80",
+      lastSyncedAt: admin.firestore.FieldValue.serverTimestamp(),
+    };
+
+    batch.set(db.collection("hackathons").doc(docId), docData, { merge: true });
+
+    if (isAnnounced && rounds.length > 0) {
+      batch.set(
+        db.collection("hackathon_history").doc(docId),
+        {
+          title: docData.title,
+          rounds,
+          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        },
+        { merge: true }
+      );
+    }
+
+    syncedCount++;
+  }
+
+  if (syncedCount > 0) {
+    await batch.commit();
+  }
+  console.log(`✔ Synced ${syncedCount} Excel hiring hackathons to Firestore.`);
+}
+
 async function syncTamilNaduAndIndiaAdditive() {
   const queries = ["india", "tamil nadu", "chennai", "coimbatore"];
   const seen = new Set();
@@ -219,11 +456,10 @@ async function runAutoSync() {
 
       await batch.commit();
       console.log("✔ Daily global sync finished successfully.");
-    } else {
-      console.log("No new global hackathons found in today's scrape.");
     }
 
     await syncTamilNaduAndIndiaAdditive();
+    await syncExcelHiringHackathons();
     console.log("✔ All sync tasks complete. Firestore is fully updated!");
   } catch (err) {
     console.error("Sync error:", err.message);
