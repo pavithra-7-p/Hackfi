@@ -252,25 +252,65 @@ async function syncExcelHiringHackathons() {
 
   const workbook = XLSX.readFile(excelPath);
   const firstSheet = workbook.Sheets[workbook.SheetNames[0]];
-  const rows = XLSX.utils.sheet_to_json(firstSheet, { defval: "" });
+  const matrix = XLSX.utils.sheet_to_json(firstSheet, { header: 1, defval: "" });
+
+  if (!matrix.length) {
+    console.log("Excel sheet is empty.");
+    return;
+  }
+
+  // Detect the real header row (handles sheets where row 1 is a banner title)
+  let headerRowIdx = 0;
+  for (let i = 0; i < Math.min(matrix.length, 5); i++) {
+    const nonEmptyCount = matrix[i].filter((cell) => String(cell).trim() !== "").length;
+    if (nonEmptyCount >= 2) {
+      headerRowIdx = i;
+      break;
+    }
+  }
+
+  const headers = matrix[headerRowIdx].map((h) => String(h).trim());
+  const dataRows = matrix.slice(headerRowIdx + 1);
   const todayIso = new Date().toISOString().slice(0, 10);
 
-  console.log(`==> Reading ${rows.length} hiring hackathon rows from ${path.basename(excelPath)}...`);
+  console.log(`==> Detected headers at row ${headerRowIdx + 1}: ${JSON.stringify(headers)}`);
+  console.log(`==> Processing ${dataRows.length} rows from ${path.basename(excelPath)}...`);
+
   const batch = db.batch();
   let syncedCount = 0;
 
-  for (const row of rows) {
+  for (const rowArr of dataRows) {
     const normalizedKeys = {};
-    for (const [k, v] of Object.entries(row)) {
-      normalizedKeys[String(k).trim().toLowerCase()] = v;
-    }
+    headers.forEach((h, idx) => {
+      if (h) {
+        normalizedKeys[h.toLowerCase()] = rowArr[idx] ?? "";
+      }
+    });
 
-    const rawTitle = String(
+    // Match exact keys first, then flexible header names like "Hackathon Name" or "Event Title"
+    let rawTitle = String(
       normalizedKeys.name ||
         normalizedKeys.hackathon ||
         normalizedKeys.title ||
+        normalizedKeys["hackathon name"] ||
+        normalizedKeys["event name"] ||
+        normalizedKeys["program name"] ||
+        normalizedKeys["challenge name"] ||
         ""
     ).trim();
+
+    if (!rawTitle) {
+      const titleEntry = Object.entries(normalizedKeys).find(
+        ([k, v]) =>
+          /(hackathon|event|program|challenge|title|name)/i.test(k) &&
+          !/organizer|company|location|url|link|date|status/i.test(k) &&
+          String(v).trim() !== ""
+      );
+      if (titleEntry) {
+        rawTitle = String(titleEntry[1]).trim();
+      }
+    }
+
     if (!rawTitle) continue;
 
     const hashId = crypto
@@ -297,10 +337,16 @@ async function syncExcelHiringHackathons() {
       todayIso
     );
 
+    const organizerEntry = Object.entries(normalizedKeys).find(([k]) =>
+      /(organizer|company|host|organization)/i.test(k)
+    );
+    const urlEntry = Object.entries(normalizedKeys).find(([k]) =>
+      /(url|link|website|portal|registration)/i.test(k)
+    );
+
     const officialUrl =
       extracted.officialRegistrationUrl ||
-      normalizedKeys.url ||
-      normalizedKeys.link ||
+      (urlEntry ? String(urlEntry[1]).trim() : "") ||
       "";
 
     const activeRound = rounds.find(
@@ -314,7 +360,9 @@ async function syncExcelHiringHackathons() {
 
     const docData = {
       title: extracted.title || rawTitle,
-      organizer: extracted.organizer || String(normalizedKeys.organizer || ""),
+      organizer:
+        extracted.organizer ||
+        (organizerEntry ? String(organizerEntry[1]).trim() : ""),
       category: "Hiring Hackathon",
       isHiringHackathon: true,
       announcementStatus: isAnnounced ? "announced" : "not_announced",
