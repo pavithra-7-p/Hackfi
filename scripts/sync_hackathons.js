@@ -26,7 +26,7 @@ function sanitizeUrl(rawUrl) {
   if (mdMatch) {
     s = mdMatch[2].trim();
   }
-  return s;
+  return /^https?:\/\//i.test(s) ? s : "";
 }
 
 function cleanHtml(text) {
@@ -153,29 +153,40 @@ function normalizeEvent(raw) {
   };
 }
 
+function classifyStage(startDate, endDate, isAnnounced, todayIso) {
+  const safeStart = startDate || null;
+  const safeEnd = endDate || safeStart;
+  let status = isAnnounced ? "upcoming" : "expected";
+
+  if (isAnnounced && safeStart) {
+    if (safeEnd && todayIso > safeEnd) {
+      status = "completed";
+    } else if (safeStart <= todayIso && (!safeEnd || todayIso <= safeEnd)) {
+      status = "ongoing";
+    } else {
+      status = "upcoming";
+    }
+  }
+
+  return {
+    startDate: isAnnounced ? safeStart : null,
+    endDate: isAnnounced ? safeEnd : null,
+    status,
+  };
+}
+
 function classifyRounds(rounds, isAnnounced, todayIso) {
   const list = Array.isArray(rounds) ? rounds : [];
-  const classified = list.map((r) => {
-    const startDate = r.startDate || null;
-    const endDate = r.endDate || startDate;
-    let status = "expected";
-
-    if (isAnnounced && startDate) {
-      if (endDate && todayIso > endDate) {
-        status = "passed";
-      } else if (startDate <= todayIso && (!endDate || todayIso <= endDate)) {
-        status = "ongoing";
-      } else {
-        status = "upcoming";
-      }
-    }
-
+  const classified = list.map((r, idx) => {
+    const timing = classifyStage(r.startDate, r.endDate, isAnnounced, todayIso);
     return {
-      name: r.name || "Stage",
-      startDate: isAnnounced ? startDate : null,
-      endDate: isAnnounced ? endDate : null,
-      details: r.details || "",
-      status,
+      stageNumber: idx + 1,
+      name: r.name || `Stage ${idx + 1}`,
+      phase: r.phase || "hackathon_round",
+      startDate: timing.startDate,
+      endDate: timing.endDate,
+      details: r.details || r.process || "",
+      status: timing.status,
     };
   });
 
@@ -185,8 +196,8 @@ function classifyRounds(rounds, isAnnounced, todayIso) {
       overallStatus = "ongoing";
     } else if (classified.some((r) => r.status === "upcoming")) {
       overallStatus = "upcoming";
-    } else if (classified.length > 0 && classified.every((r) => r.status === "passed")) {
-      overallStatus = "passed";
+    } else if (classified.length > 0 && classified.every((r) => r.status === "completed")) {
+      overallStatus = "completed";
     } else {
       overallStatus = "announced";
     }
@@ -254,50 +265,25 @@ function extractJsonObject(rawText) {
   return JSON.parse(cleaned);
 }
 
-function buildFallbackFromRow(xlRow, rawTitle) {
-  const statusText = String(
-    xlRow["latest edition / status (as of 8 dec 2026)"] ||
-      xlRow.status ||
-      ""
-  ).trim();
-  const windowText = String(
-    xlRow["possible month(s) it happens"] ||
-      xlRow["possible window"] ||
-      xlRow.window ||
-      ""
-  ).trim();
-  const regLink = sanitizeUrl(xlRow["where to register"] || xlRow.url || xlRow.link);
-  const siteLink = sanitizeUrl(xlRow["official site"] || xlRow.website);
-  const domainText = String(xlRow.domain || xlRow.organizer || "").trim();
-  const notesText = String(xlRow["corrections / notes"] || xlRow.notes || "").trim();
-
-  const urlCandidate = regLink || siteLink;
-  const officialRegistrationUrl = /^https?:\/\//i.test(urlCandidate)
-    ? urlCandidate
-    : "";
-
-  const isOfficiallyAnnounced =
-    /\b(open|announced|live|active|register|registration open)\b/i.test(
-      statusText
-    ) && !/not yet|expected|tbd|closed|ended/i.test(statusText);
-
-  const highlights = [statusText, notesText].filter(Boolean).slice(0, 4);
-
+function buildFallbackFromRow(rawTitle, companyName) {
+  const organizer = companyName || rawTitle;
   return {
     title: rawTitle,
-    organizer: domainText || rawTitle,
-    isOfficiallyAnnounced,
-    officialRegistrationUrl,
-    registrationOpen: isOfficiallyAnnounced,
-    possibleDateWindow: windowText || statusText || "Expected window TBA",
+    organizer,
+    isOfficiallyAnnounced: false,
+    officialRegistrationUrl: "",
+    registrationStartDate: null,
+    registrationEndDate: null,
+    registrationOpen: false,
+    possibleDateWindow: "Check official portal (live lookup quota reached)",
     eligibility: "",
     hiringOutcome: "",
-    highlights,
+    highlights: [`Organizer: ${organizer}`, "Status pending live verification"],
     rounds: [],
   };
 }
 
-async function verifyHiringHackathonLive(xlRow, historicalRounds, todayIso, rawTitle) {
+async function verifyHiringHackathonLive(rawTitle, companyName, historicalRounds, todayIso) {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) {
     throw new Error("GEMINI_API_KEY secret is not configured.");
@@ -305,14 +291,13 @@ async function verifyHiringHackathonLive(xlRow, historicalRounds, todayIso, rawT
 
   const prompt = [
     `Today's exact date is ${todayIso}.`,
-    `Search the live web for the latest 2026–2027 edition of this hiring hackathon: "${rawTitle}".`,
-    `Additional spreadsheet context (if any): ${JSON.stringify(xlRow)}`,
+    `Search the live web for the latest 2026–2027 edition of this hiring hackathon: "${rawTitle}" organized by "${companyName || "Unknown Organizer"}".`,
     `Historical Cycle Rounds: ${JSON.stringify(historicalRounds)}`,
     "Strict Rules:",
     "1. Determine if the current or upcoming 2026/2027 edition is OFFICIALLY ANNOUNCED on the official website or official portal.",
-    "2. If OFFICIALLY ANNOUNCED: set isOfficiallyAnnounced = true, extract exact officialRegistrationUrl, registrationOpen (true/false), eligibility, hiringOutcome, 2 to 4 crisp highlights (no old 2024 notes), and ALL rounds with exact ISO dates (YYYY-MM-DD) for startDate and endDate plus round details.",
-    "3. If STILL NOT OFFICIALLY ANNOUNCED: set isOfficiallyAnnounced = false, provide a realistic possibleDateWindow based on past editions (e.g., 'Expected Jan – Feb 2027' or 'Usually July – September'), and include expected stage names with null dates.",
-    '4. Output ONLY raw JSON (no markdown fences, no commentary) matching: {"title":"string","organizer":"string","isOfficiallyAnnounced":true,"officialRegistrationUrl":"string or null","registrationOpen":true,"possibleDateWindow":"string","eligibility":"string","hiringOutcome":"string","highlights":["string"],"rounds":[{"name":"string","startDate":"YYYY-MM-DD or null","endDate":"YYYY-MM-DD or null","details":"string"}]}',
+    "2. If OFFICIALLY ANNOUNCED: set isOfficiallyAnnounced = true, extract exact officialRegistrationUrl, registrationStartDate (YYYY-MM-DD or null), registrationEndDate (YYYY-MM-DD or null), registrationOpen (true/false), eligibility, hiringOutcome, 2 to 4 crisp highlights, and ALL process phases/rounds in chronological order (including registration, submission, shortlisting, and hackathon rounds) with exact ISO dates (YYYY-MM-DD) for startDate and endDate plus step-by-step details.",
+    "3. If STILL NOT OFFICIALLY ANNOUNCED: set isOfficiallyAnnounced = false, registrationStartDate = null, registrationEndDate = null, registrationOpen = false, provide a realistic possibleDateWindow based on past editions (e.g., 'Expected Jan – Feb 2027' or 'Usually July – September'), and list expected stages (registration, submission, shortlisting, rounds) with null dates and process details.",
+    '4. Output ONLY raw JSON (no markdown fences, no commentary) matching: {"title":"string","organizer":"string","isOfficiallyAnnounced":true,"officialRegistrationUrl":"string or null","registrationStartDate":"YYYY-MM-DD or null","registrationEndDate":"YYYY-MM-DD or null","registrationOpen":true,"possibleDateWindow":"string","eligibility":"string","hiringOutcome":"string","highlights":["string"],"rounds":[{"name":"string","phase":"registration|submission|shortlisting|hackathon_round","startDate":"YYYY-MM-DD or null","endDate":"YYYY-MM-DD or null","details":"string"}]}',
   ].join("\n");
 
   try {
@@ -321,9 +306,9 @@ async function verifyHiringHackathonLive(xlRow, historicalRounds, todayIso, rawT
   } catch (apiErr) {
     if (/429|quota/i.test(apiErr.message)) {
       console.warn(
-        `Quota hit for "${rawTitle}"; falling back to spreadsheet fields.`
+        `Quota hit for "${rawTitle}" (${companyName || "n/a"}); falling back cleanly.`
       );
-      return buildFallbackFromRow(xlRow, rawTitle);
+      return buildFallbackFromRow(rawTitle, companyName);
     }
     throw apiErr;
   }
@@ -361,11 +346,16 @@ async function syncExcelHiringHackathons() {
     return;
   }
 
-  const headerKeywords = ["event", "name", "hackathon", "title", "organizer", "company", "domain"];
+  const eventKeywords = ["event", "hackathon", "challenge", "competition", "name", "title"];
+  const orgKeywords = ["organizer", "organisation", "organization", "company", "firm", "host", "domain"];
   let headerRowIdx = -1;
   for (let i = 0; i < Math.min(matrix.length, 5); i++) {
     const cells = matrix[i].map((c) => String(c).trim().toLowerCase()).filter(Boolean);
-    if (cells.some((c) => headerKeywords.some((kw) => c === kw || c.includes(kw)))) {
+    if (
+      cells.some((c) =>
+        [...eventKeywords, ...orgKeywords].some((kw) => c === kw || c.includes(kw))
+      )
+    ) {
       headerRowIdx = i;
       break;
     }
@@ -373,9 +363,20 @@ async function syncExcelHiringHackathons() {
 
   const hasExplicitHeader = headerRowIdx !== -1;
   const headers = hasExplicitHeader
-    ? matrix[headerRowIdx].map((h) => String(h).trim())
-    : ["hackathon", "organizer"];
+    ? matrix[headerRowIdx].map((h) => String(h).trim().toLowerCase())
+    : ["event", "organizer"];
   const dataRows = hasExplicitHeader ? matrix.slice(headerRowIdx + 1) : matrix;
+
+  const eventColIdx = headers.findIndex((h) =>
+    eventKeywords.some((kw) => h === kw || h.includes(kw))
+  );
+  const orgColIdx = headers.findIndex((h) =>
+    orgKeywords.some((kw) => h === kw || h.includes(kw))
+  );
+
+  const resolvedEventIdx = eventColIdx !== -1 ? eventColIdx : 0;
+  const resolvedOrgIdx =
+    orgColIdx !== -1 && orgColIdx !== resolvedEventIdx ? orgColIdx : 1;
 
   const todayIso = new Date().toISOString().slice(0, 10);
   const rowDelayMs = Number(process.env.GEMINI_ROW_DELAY_MS || 1500);
@@ -394,28 +395,15 @@ async function syncExcelHiringHackathons() {
 
   for (let i = 0; i < dataRows.length; i++) {
     const rowArr = dataRows[i];
-    const normalizedKeys = {};
-    headers.forEach((h, idx) => {
-      if (h) {
-        normalizedKeys[h.toLowerCase()] = rowArr[idx] ?? "";
-      }
-    });
-
-    const rawTitle = String(
-      normalizedKeys.event ||
-        normalizedKeys.name ||
-        normalizedKeys.hackathon ||
-        normalizedKeys.title ||
-        rowArr[0] ||
-        ""
-    ).trim();
+    const rawTitle = String(rowArr[resolvedEventIdx] ?? "").trim();
+    const companyName = String(rowArr[resolvedOrgIdx] ?? "").trim();
 
     if (!rawTitle) continue;
 
     try {
       const hashId = crypto
         .createHash("sha256")
-        .update(rawTitle.toLowerCase())
+        .update(`${rawTitle.toLowerCase()}::${companyName.toLowerCase()}`)
         .digest("hex")
         .slice(0, 16);
       const docId = `hiring-${hashId}`;
@@ -435,12 +423,12 @@ async function syncExcelHiringHackathons() {
         ? histSnap.data().rounds || []
         : [];
 
-      console.log(`🔍 Fetching live status for: ${rawTitle}...`);
+      console.log(`🔍 Fetching live status for: ${rawTitle} (${companyName || "Organizer"})...`);
       const extracted = await verifyHiringHackathonLive(
-        normalizedKeys,
+        rawTitle,
+        companyName,
         historicalRounds,
-        todayIso,
-        rawTitle
+        todayIso
       );
       const isAnnounced = Boolean(extracted.isOfficiallyAnnounced);
       const { classified: rounds, overallStatus } = classifyRounds(
@@ -449,35 +437,36 @@ async function syncExcelHiringHackathons() {
         todayIso
       );
 
-      const officialUrl =
-        sanitizeUrl(extracted.officialRegistrationUrl) ||
-        sanitizeUrl(normalizedKeys["where to register"]) ||
-        sanitizeUrl(normalizedKeys["official site"]);
+      const officialUrl = sanitizeUrl(extracted.officialRegistrationUrl);
+      const regStart = isAnnounced && extracted.registrationStartDate ? String(extracted.registrationStartDate) : null;
+      const regEnd = isAnnounced && extracted.registrationEndDate ? String(extracted.registrationEndDate) : null;
 
       const activeRound = rounds.find(
         (r) => r.status === "ongoing" || r.status === "upcoming"
       );
       const fallbackDeadline = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000);
       const targetDeadline =
-        isAnnounced && activeRound?.endDate
-          ? new Date(activeRound.endDate)
+        isAnnounced && (activeRound?.endDate || regEnd)
+          ? new Date(activeRound?.endDate || regEnd)
           : fallbackDeadline;
+      const targetStart =
+        isAnnounced && (regStart || activeRound?.startDate)
+          ? new Date(regStart || activeRound?.startDate)
+          : new Date();
 
       const docData = {
         title: extracted.title || rawTitle,
-        organizer:
-          extracted.organizer ||
-          String(normalizedKeys.domain || normalizedKeys.organizer || "").trim() ||
-          rawTitle,
+        organizer: extracted.organizer || companyName || rawTitle,
         category: "Hiring Hackathon",
         isHiringHackathon: true,
         announcementStatus: isAnnounced ? "announced" : "not_announced",
         overallStatus,
         registrationOpen: Boolean(extracted.registrationOpen) && isAnnounced,
+        registrationStartDate: regStart,
+        registrationEndDate: regEnd,
         possibleDateWindow:
           extracted.possibleDateWindow ||
-          String(normalizedKeys["possible month(s) it happens"] || "").trim() ||
-          "Dates not yet announced",
+          (isAnnounced ? "Officially announced" : "Expected dates not yet announced"),
         eligibility: extracted.eligibility || "",
         hiringOutcome: extracted.hiringOutcome || "",
         highlights: Array.isArray(extracted.highlights)
@@ -491,7 +480,9 @@ async function syncExcelHiringHackathons() {
         deadline: admin.firestore.Timestamp.fromDate(
           isNaN(targetDeadline.getTime()) ? fallbackDeadline : targetDeadline
         ),
-        startDate: admin.firestore.Timestamp.fromDate(new Date()),
+        startDate: admin.firestore.Timestamp.fromDate(
+          isNaN(targetStart.getTime()) ? new Date() : targetStart
+        ),
         isInternational: false,
         isRecurring: true,
         tags: Array.from(
@@ -524,7 +515,7 @@ async function syncExcelHiringHackathons() {
       }
 
       console.log(
-        `✔ Prepared ${docData.title} [${docData.announcementStatus}] (${rounds.length} rounds)`
+        `✔ Prepared ${docData.title} [${docData.announcementStatus}] (${rounds.length} stages)`
       );
       syncedCount++;
     } catch (rowErr) {
