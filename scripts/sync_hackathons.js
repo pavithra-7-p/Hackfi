@@ -13,6 +13,10 @@ admin.initializeApp({
 
 const db = admin.firestore();
 
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 function cleanHtml(text) {
   if (!text) return "";
   return text.replace(/<[^>]*>/g, "").replace(/\s+/g, " ").trim();
@@ -181,42 +185,53 @@ async function callGeminiWithFallback(prompt, apiKey) {
   const cleanKey = String(apiKey || "").trim();
   const candidates = [
     { version: "v1beta", model: "gemini-2.5-flash" },
+    { version: "v1beta", model: "gemini-2.5-flash-lite" },
     { version: "v1beta", model: "gemini-3.5-flash" },
-    { version: "v1beta", model: "gemini-3.1-flash-lite" },
   ];
 
   let lastErr = null;
 
   for (const { version, model } of candidates) {
-    const endpoint =
-      "https://generativelanguage.googleapis.com/" +
-      version +
-      "/models/" +
-      model +
-      ":generateContent?key=" +
-      encodeURIComponent(cleanKey);
+    const urlObj = new URL(
+      `https://generativelanguage.googleapis.com/${version}/models/${model}:generateContent`
+    );
+    urlObj.searchParams.set("key", cleanKey);
 
-    try {
-      const res = await axios.post(
-        endpoint,
-        {
-          contents: [{ parts: [{ text: prompt }] }],
-          tools: [{ google_search: {} }],
-          generationConfig: {
-            responseMimeType: "application/json",
-            temperature: 0.1,
+    let attempt = 0;
+    const maxRetries = 2;
+
+    while (attempt <= maxRetries) {
+      try {
+        const res = await axios.post(
+          urlObj.toString(),
+          {
+            contents: [{ parts: [{ text: prompt }] }],
+            tools: [{ google_search: {} }],
+            generationConfig: {
+              responseMimeType: "application/json",
+              temperature: 0.1,
+            },
           },
-        },
-        { timeout: 30000 }
-      );
-      return res.data?.candidates?.[0]?.content?.parts?.[0]?.text || "{}";
-    } catch (err) {
-      const status = err.response?.status;
-      const apiMsg =
-        err.response?.data?.error?.message || err.message || "Unknown error";
-      lastErr = new Error(`[${model} / ${status || "ERR"}] ${apiMsg}`);
+          { timeout: 30000 }
+        );
+        return res.data?.candidates?.[0]?.content?.parts?.[0]?.text || "{}";
+      } catch (err) {
+        const status = err.response?.status;
+        const apiMsg =
+          err.response?.data?.error?.message || err.message || "Unknown error";
+        lastErr = new Error(`[${model} / ${status || "ERR"}] ${apiMsg}`);
 
-      if (status !== 404) {
+        if (status === 429 && attempt < maxRetries) {
+          const waitMs = (attempt + 1) * 8000;
+          await sleep(waitMs);
+          attempt++;
+          continue;
+        }
+
+        if (status === 404 || status === 429) {
+          break;
+        }
+
         throw lastErr;
       }
     }
@@ -225,58 +240,79 @@ async function callGeminiWithFallback(prompt, apiKey) {
   throw lastErr || new Error("No Gemini model endpoint returned a valid response.");
 }
 
-async function verifyHiringHackathonLive(xlRow, historicalRounds, todayIso) {
+function buildFallbackFromRow(xlRow, rawTitle) {
+  const statusText = String(
+    xlRow["latest edition / status (as of 8 dec 2026)"] || ""
+  ).trim();
+  const windowText = String(
+    xlRow["possible month(s) it happens"] || ""
+  ).trim();
+  const regLink = String(xlRow["where to register"] || "").trim();
+  const siteLink = String(xlRow["official site"] || "").trim();
+  const domainText = String(xlRow.domain || "").trim();
+  const notesText = String(xlRow["corrections / notes"] || "").trim();
+
+  const urlCandidate = regLink || siteLink;
+  const officialRegistrationUrl = /^https?:\/\//i.test(urlCandidate)
+    ? urlCandidate
+    : "";
+
+  const isOfficiallyAnnounced =
+    /\b(open|announced|live|active|register|registration open)\b/i.test(
+      statusText
+    ) && !/not yet|expected|tbd|closed|ended/i.test(statusText);
+
+  const highlights = [statusText, notesText].filter(Boolean).slice(0, 4);
+
+  return {
+    title: rawTitle,
+    organizer: domainText || rawTitle,
+    isOfficiallyAnnounced,
+    officialRegistrationUrl,
+    registrationOpen: isOfficiallyAnnounced,
+    possibleDateWindow: windowText || statusText || "Dates not yet announced",
+    eligibility: "",
+    hiringOutcome: "",
+    highlights,
+    rounds: [],
+  };
+}
+
+async function verifyHiringHackathonLive(xlRow, historicalRounds, todayIso, rawTitle) {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) {
     throw new Error("GEMINI_API_KEY secret is not configured.");
   }
 
-  const prompt = `
-Today's date is ${todayIso}.
-Check the live official website and official announcements for this hiring hackathon:
-Excel Row: ${JSON.stringify(xlRow)}
-Historical Cycle Rounds: ${JSON.stringify(historicalRounds)}
+  const prompt = [
+    `Today's date is ${todayIso}.`,
+    "Check the live official website and official announcements for this hiring hackathon:",
+    `Excel Row: ${JSON.stringify(xlRow)}`,
+    `Historical Cycle Rounds: ${JSON.stringify(historicalRounds)}`,
+    "Rules:",
+    "1. Determine if the current or upcoming edition is OFFICIALLY ANNOUNCED on the official website.",
+    "2. If OFFICIALLY ANNOUNCED: set isOfficiallyAnnounced = true, extract exact officialRegistrationUrl, registrationOpen (true/false), eligibility, hiringOutcome, 3 to 5 key highlights, and all rounds with ISO dates (YYYY-MM-DD) and details.",
+    "3. If STILL NOT ANNOUNCED: set isOfficiallyAnnounced = false, estimate possibleDateWindow from historical cycle dates or prior editions, and include expected stage names with null dates.",
+    'Return ONLY valid JSON matching: {"title":"string","organizer":"string","isOfficiallyAnnounced":true,"officialRegistrationUrl":"string or null","registrationOpen":true,"possibleDateWindow":"string","eligibility":"string","hiringOutcome":"string","highlights":["string"],"rounds":[{"name":"string","startDate":"YYYY-MM-DD or null","endDate":"YYYY-MM-DD or null","details":"string"}]}',
+  ].join("\n");
 
-Rules:
-1. Determine if the current or upcoming edition is OFFICIALLY ANNOUNCED on the official website.
-2. If OFFICIALLY ANNOUNCED:
-   - Set isOfficiallyAnnounced = true.
-   - Extract exact officialRegistrationUrl, registrationOpen (true/false), eligibility, hiringOutcome, and 3 to 5 key highlights.
-   - Extract all rounds with exact ISO dates (YYYY-MM-DD) and a concise description.
-3. If STILL NOT ANNOUNCED:
-   - Set isOfficiallyAnnounced = false.
-   - Estimate possibleDateWindow (e.g., "Expected: Oct – Nov 2026 (Possible)") from historical cycle dates or prior editions.
-   - Include expected stage names with null dates.
-
-Return ONLY valid JSON:
-{
-  "title": "string",
-  "organizer": "string",
-  "isOfficiallyAnnounced": true,
-  "officialRegistrationUrl": "string or null",
-  "registrationOpen": true,
-  "possibleDateWindow": "string",
-  "eligibility": "string",
-  "hiringOutcome": "string",
-  "highlights": ["string"],
-  "rounds": [
-    {
-      "name": "string",
-      "startDate": "YYYY-MM-DD or null",
-      "endDate": "YYYY-MM-DD or null",
-      "details": "string"
+  try {
+    const rawText = await callGeminiWithFallback(prompt, apiKey);
+    const cleaned = rawText
+      .replace(/^```json\s*/i, "")
+      .replace(/^```\s*/i, "")
+      .replace(/\s*```$/i, "")
+      .trim();
+    return JSON.parse(cleaned);
+  } catch (apiErr) {
+    if (/429|quota/i.test(apiErr.message)) {
+      console.warn(
+        `Quota hit for "${rawTitle}"; falling back to spreadsheet fields.`
+      );
+      return buildFallbackFromRow(xlRow, rawTitle);
     }
-  ]
-}
-`;
-
-  const rawText = await callGeminiWithFallback(prompt, apiKey);
-  const cleaned = rawText
-    .replace(/^```json\s*/i, "")
-    .replace(/^```\s*/i, "")
-    .replace(/\s*```$/i, "")
-    .trim();
-  return JSON.parse(cleaned);
+    throw apiErr;
+  }
 }
 
 async function syncExcelHiringHackathons() {
@@ -310,6 +346,7 @@ async function syncExcelHiringHackathons() {
   const headers = matrix[headerRowIdx].map((h) => String(h).trim());
   const dataRows = matrix.slice(headerRowIdx + 1);
   const todayIso = new Date().toISOString().slice(0, 10);
+  const rowDelayMs = Number(process.env.GEMINI_ROW_DELAY_MS || 2200);
 
   console.log(`==> Detected headers at row ${headerRowIdx + 1}: ${JSON.stringify(headers)}`);
   console.log(`==> Processing ${dataRows.length} rows from ${path.basename(excelPath)}...`);
@@ -317,7 +354,8 @@ async function syncExcelHiringHackathons() {
   const batch = db.batch();
   let syncedCount = 0;
 
-  for (const rowArr of dataRows) {
+  for (let i = 0; i < dataRows.length; i++) {
+    const rowArr = dataRows[i];
     const normalizedKeys = {};
     headers.forEach((h, idx) => {
       if (h) {
@@ -351,7 +389,8 @@ async function syncExcelHiringHackathons() {
       const extracted = await verifyHiringHackathonLive(
         normalizedKeys,
         historicalRounds,
-        todayIso
+        todayIso,
+        rawTitle
       );
       const isAnnounced = Boolean(extracted.isOfficiallyAnnounced);
       const { classified: rounds, overallStatus } = classifyRounds(
@@ -442,12 +481,28 @@ async function syncExcelHiringHackathons() {
     } catch (rowErr) {
       console.warn(`Skipping row "${rawTitle}": ${rowErr.message}`);
     }
+
+    if (i < dataRows.length - 1 && rowDelayMs > 0) {
+      await sleep(rowDelayMs);
+    }
   }
 
   if (syncedCount > 0) {
     await batch.commit();
   }
   console.log(`✔ Synced ${syncedCount} Excel hiring hackathons to Firestore.`);
+}
+
+function buildDevpostUrl(paramsObj) {
+  const urlObj = new URL("[https://devpost.com/api/hackathons](https://devpost.com/api/hackathons)");
+  Object.entries(paramsObj).forEach(([key, val]) => {
+    if (Array.isArray(val)) {
+      val.forEach((v) => urlObj.searchParams.append(key, v));
+    } else if (val !== undefined && val !== null) {
+      urlObj.searchParams.set(key, String(val));
+    }
+  });
+  return urlObj.toString();
 }
 
 async function syncTamilNaduAndIndiaAdditive() {
@@ -458,10 +513,10 @@ async function syncTamilNaduAndIndiaAdditive() {
 
   for (const q of queries) {
     try {
-      const url =
-        "[https://devpost.com/api/hackathons?search=](https://devpost.com/api/hackathons?search=)" +
-        encodeURIComponent(q) +
-        "&status[]=upcoming&status[]=open";
+      const url = buildDevpostUrl({
+        search: q,
+        "status[]": ["upcoming", "open"],
+      });
       const response = await axios.get(url, {
         headers: { "User-Agent": "Mozilla/5.0" },
         timeout: 20000,
@@ -514,8 +569,10 @@ async function runAutoSync() {
   console.log("==> Running Autonomous Daily Hackathon Ingestion...");
 
   try {
-    const globalUrl =
-      "[https://devpost.com/api/hackathons?challenge_type](https://devpost.com/api/hackathons?challenge_type)[]=online&status[]=upcoming&status[]=open";
+    const globalUrl = buildDevpostUrl({
+      "challenge_type[]": ["online"],
+      "status[]": ["upcoming", "open"],
+    });
     const response = await axios.get(globalUrl, {
       headers: { "User-Agent": "Mozilla/5.0" },
       timeout: 20000,
