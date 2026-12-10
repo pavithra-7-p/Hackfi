@@ -389,16 +389,17 @@ async function syncExcelHiringHackathons() {
 
   const todayIso = new Date().toISOString().slice(0, 10);
   const rowDelayMs = Number(process.env.GEMINI_ROW_DELAY_MS || 4500);
-  const forceResync = process.env.FORCE_RESYNC === "true";
+  const forceResync = process.env.FORCE_RESYNC !== "false";
 
   console.log(`==> Reading ${path.basename(excelPath)} (headerRow=${hasExplicitHeader ? headerRowIdx + 1 : "none"})`);
-  console.log(`==> Processing ${dataRows.length} rows...`);
+  console.log(`==> Processing ${dataRows.length} rows (forceResync=${forceResync})...`);
 
   const hiringPosterUrl =
     ["https:", "", "images.unsplash.com", "photo-1517694712202-14dd9538aa97"].join("/") +
     "?auto=format&fit=crop&w=800&q=80";
 
   const batch = db.batch();
+  const activeDocIds = new Set();
   let syncedCount = 0;
 
   for (let i = 0; i < dataRows.length; i++) {
@@ -428,6 +429,7 @@ async function syncExcelHiringHackathons() {
         .digest("hex")
         .slice(0, 16);
       const docId = `hiring-${hashId}`;
+      activeDocIds.add(docId);
 
       const existingSnap = await db.collection("hackathons").doc(docId).get();
       if (!forceResync && existingSnap.exists) {
@@ -541,6 +543,24 @@ async function syncExcelHiringHackathons() {
 
     if (i < dataRows.length - 1 && rowDelayMs > 0) {
       await sleep(rowDelayMs);
+    }
+  }
+
+  // Remove stale hiring-... docs from earlier spreadsheets that are no longer in the Excel file
+  if (activeDocIds.size > 0) {
+    const existingHiringSnap = await db
+      .collection("hackathons")
+      .where("isHiringHackathon", "==", true)
+      .get();
+    let removedCount = 0;
+    existingHiringSnap.forEach((doc) => {
+      if (doc.id.startsWith("hiring-") && !activeDocIds.has(doc.id)) {
+        batch.delete(doc.ref);
+        removedCount++;
+      }
+    });
+    if (removedCount > 0) {
+      console.log(`🗑 Removing ${removedCount} stale hiring hackathon docs...`);
     }
   }
 
