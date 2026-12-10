@@ -31,7 +31,15 @@ function sanitizeUrl(rawUrl) {
 
 function cleanHtml(text) {
   if (!text) return "";
-  return text.replace(/<[^>]*>/g, "").replace(/\s+/g, " ").trim();
+  return String(text)
+    .replace(/<[^>]*>/g, " ")
+    .replace(/&amp;/g, "&")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/\s+/g, " ")
+    .trim();
 }
 
 function resolveLocationLabel(raw, mode) {
@@ -206,12 +214,66 @@ function classifyRounds(rounds, isAnnounced, todayIso) {
   return { classified, overallStatus };
 }
 
-async function callGeminiWithFallback(prompt, apiKey) {
+async function fetchWebContext(rawTitle, companyName) {
+  const query = `${rawTitle} ${companyName || ""} hiring hackathon 2026 2027 registration dates rounds`.trim();
+  const ddgUrl = `https://lite.duckduckgo.com/lite/?q=${encodeURIComponent(query)}`;
+
+  try {
+    const res = await axios.get(ddgUrl, {
+      timeout: 15000,
+      headers: {
+        "User-Agent":
+          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        Accept: "text/html,application/xhtml+xml",
+      },
+    });
+
+    const html = String(res.data || "");
+    const results = [];
+
+    // Extract result links + titles from DuckDuckGo Lite
+    const linkRegex = /<a[^>]+class=['"]result-link['"][^>]+href=['"]([^'"]+)['"][^>]*>([\s\S]*?)<\/a>/gi;
+    const snippetRegex = /<td[^>]+class=['"]result-snippet['"][^>]*>([\s\S]*?)<\/td>/gi;
+
+    const links = [];
+    let m;
+    while ((m = linkRegex.exec(html)) !== null && links.length < 6) {
+      let href = m[1];
+      if (href.includes("uddg=")) {
+        const uMatch = href.match(/uddg=([^&]+)/);
+        if (uMatch) href = decodeURIComponent(uMatch[1]);
+      }
+      links.push({ url: sanitizeUrl(href), title: cleanHtml(m[2]) });
+    }
+
+    const snippets = [];
+    while ((m = snippetRegex.exec(html)) !== null && snippets.length < 6) {
+      snippets.push(cleanHtml(m[1]));
+    }
+
+    for (let i = 0; i < Math.max(links.length, snippets.length); i++) {
+      const item = links[i] || { url: "", title: "" };
+      const snip = snippets[i] || "";
+      if (item.title || snip) {
+        results.push(
+          `[${i + 1}] Title: ${item.title}\nURL: ${item.url}\nSnippet: ${snip}`
+        );
+      }
+    }
+
+    return results.join("\n\n");
+  } catch (err) {
+    console.warn(`Web search fetch warning for "${rawTitle}": ${err.message}`);
+    return "";
+  }
+}
+
+async function callGeminiStandard(prompt, apiKey) {
   const cleanKey = String(apiKey || "").trim();
   const candidates = [
-    { version: "v1beta", model: "gemini-3.5-flash-lite" },
-    { version: "v1beta", model: "gemini-4-hydrogen" },
-    { version: "v1beta", model: "gemini-3.6-flash" },
+    { version: "v1beta", model: "gemini-2.5-flash-lite" },
+    { version: "v1beta", model: "gemini-2.5-flash" },
+    { version: "v1beta", model: "gemini-2.0-flash" },
   ];
 
   const apiHost = ["https:", "", "generativelanguage.googleapis.com"].join("/");
@@ -225,12 +287,12 @@ async function callGeminiWithFallback(prompt, apiKey) {
         endpoint,
         {
           contents: [{ parts: [{ text: prompt }] }],
-          tools: [{ google_search: {} }],
           generationConfig: {
             temperature: 0.1,
+            responseMimeType: "application/json",
           },
         },
-        { timeout: 20000 }
+        { timeout: 25000 }
       );
       return res.data?.candidates?.[0]?.content?.parts?.[0]?.text || "{}";
     } catch (err) {
@@ -265,20 +327,26 @@ function extractJsonObject(rawText) {
   return JSON.parse(cleaned);
 }
 
-function buildFallbackFromRow(rawTitle, companyName) {
+function buildFallbackFromRow(rawTitle, companyName, webContext) {
   const organizer = companyName || rawTitle;
+  const urlMatch = String(webContext || "").match(/URL:\s*(https?:\/\/[^\s]+)/i);
+  const discoveredUrl = urlMatch ? sanitizeUrl(urlMatch[1]) : "";
+
   return {
     title: rawTitle,
     organizer,
     isOfficiallyAnnounced: false,
-    officialRegistrationUrl: "",
+    officialRegistrationUrl: discoveredUrl,
     registrationStartDate: null,
     registrationEndDate: null,
     registrationOpen: false,
-    possibleDateWindow: "Check official portal (live lookup quota reached)",
+    possibleDateWindow: "Expected annual hiring cycle (dates pending verification)",
     eligibility: "",
     hiringOutcome: "",
-    highlights: [`Organizer: ${organizer}`, "Status pending live verification"],
+    highlights: [
+      `Organized by ${organizer}`,
+      discoveredUrl ? `Reference portal: ${discoveredUrl}` : "Official schedule pending",
+    ],
     rounds: [],
   };
 }
@@ -289,26 +357,29 @@ async function verifyHiringHackathonLive(rawTitle, companyName, historicalRounds
     throw new Error("GEMINI_API_KEY secret is not configured.");
   }
 
+  const webContext = await fetchWebContext(rawTitle, companyName);
+
   const prompt = [
     `Today's exact date is ${todayIso}.`,
-    `Search the live web for the latest 2026–2027 edition of this hiring hackathon: "${rawTitle}" organized by "${companyName || "Unknown Organizer"}".`,
+    `Analyze the latest 2026–2027 edition of the hiring hackathon "${rawTitle}" organized by "${companyName || "Unknown Organizer"}".`,
+    `Live Web Search Results:\n${webContext || "(No live web snippets returned; use verified annual cycle knowledge without inventing false exact dates.)"}`,
     `Historical Cycle Rounds: ${JSON.stringify(historicalRounds)}`,
     "Strict Rules:",
-    "1. Determine if the current or upcoming 2026/2027 edition is OFFICIALLY ANNOUNCED on the official website or official portal.",
-    "2. If OFFICIALLY ANNOUNCED: set isOfficiallyAnnounced = true, extract exact officialRegistrationUrl, registrationStartDate (YYYY-MM-DD or null), registrationEndDate (YYYY-MM-DD or null), registrationOpen (true/false), eligibility, hiringOutcome, 2 to 4 crisp highlights, and ALL process phases/rounds in chronological order (including registration, submission, shortlisting, and hackathon rounds) with exact ISO dates (YYYY-MM-DD) for startDate and endDate plus step-by-step details.",
-    "3. If STILL NOT OFFICIALLY ANNOUNCED: set isOfficiallyAnnounced = false, registrationStartDate = null, registrationEndDate = null, registrationOpen = false, provide a realistic possibleDateWindow based on past editions (e.g., 'Expected Jan – Feb 2027' or 'Usually July – September'), and list expected stages (registration, submission, shortlisting, rounds) with null dates and process details.",
-    '4. Output ONLY raw JSON (no markdown fences, no commentary) matching: {"title":"string","organizer":"string","isOfficiallyAnnounced":true,"officialRegistrationUrl":"string or null","registrationStartDate":"YYYY-MM-DD or null","registrationEndDate":"YYYY-MM-DD or null","registrationOpen":true,"possibleDateWindow":"string","eligibility":"string","hiringOutcome":"string","highlights":["string"],"rounds":[{"name":"string","phase":"registration|submission|shortlisting|hackathon_round","startDate":"YYYY-MM-DD or null","endDate":"YYYY-MM-DD or null","details":"string"}]}',
+    "1. Determine if the current or upcoming 2026/2027 edition is OFFICIALLY ANNOUNCED based on the search results and official cycle.",
+    "2. If OFFICIALLY ANNOUNCED: set isOfficiallyAnnounced = true, extract exact officialRegistrationUrl (prefer official company/Unstop/HackerEarth/Devfolio URL from the snippets), registrationStartDate (YYYY-MM-DD or null), registrationEndDate (YYYY-MM-DD or null), registrationOpen (true/false), eligibility, hiringOutcome, 2 to 4 crisp highlights, and ALL process phases/rounds in chronological order (including registration, submission, shortlisting, and hackathon rounds) with exact ISO dates (YYYY-MM-DD) for startDate and endDate plus step-by-step details.",
+    "3. If STILL NOT OFFICIALLY ANNOUNCED: set isOfficiallyAnnounced = false, registrationStartDate = null, registrationEndDate = null, registrationOpen = false, provide a realistic possibleDateWindow based on past editions (e.g., 'Expected Jul – Sep 2027' or 'Usually Jan – Feb 2027'), and list typical expected stages (registration, submission, shortlisting, rounds) with null dates and process details.",
+    '4. Output ONLY raw JSON matching: {"title":"string","organizer":"string","isOfficiallyAnnounced":true,"officialRegistrationUrl":"string or null","registrationStartDate":"YYYY-MM-DD or null","registrationEndDate":"YYYY-MM-DD or null","registrationOpen":true,"possibleDateWindow":"string","eligibility":"string","hiringOutcome":"string","highlights":["string"],"rounds":[{"name":"string","phase":"registration|submission|shortlisting|hackathon_round","startDate":"YYYY-MM-DD or null","endDate":"YYYY-MM-DD or null","details":"string"}]}',
   ].join("\n");
 
   try {
-    const rawText = await callGeminiWithFallback(prompt, apiKey);
+    const rawText = await callGeminiStandard(prompt, apiKey);
     return extractJsonObject(rawText);
   } catch (apiErr) {
     if (/429|quota/i.test(apiErr.message)) {
       console.warn(
-        `Quota hit for "${rawTitle}" (${companyName || "n/a"}); falling back cleanly.`
+        `Rate limit hit for "${rawTitle}" (${companyName || "n/a"}); using web-context fallback.`
       );
-      return buildFallbackFromRow(rawTitle, companyName);
+      return buildFallbackFromRow(rawTitle, companyName, webContext);
     }
     throw apiErr;
   }
@@ -379,7 +450,7 @@ async function syncExcelHiringHackathons() {
     orgColIdx !== -1 && orgColIdx !== resolvedEventIdx ? orgColIdx : 1;
 
   const todayIso = new Date().toISOString().slice(0, 10);
-  const rowDelayMs = Number(process.env.GEMINI_ROW_DELAY_MS || 1500);
+  const rowDelayMs = Number(process.env.GEMINI_ROW_DELAY_MS || 2000);
   const forceResync = process.env.FORCE_RESYNC !== "false";
 
   console.log(`==> Reading ${path.basename(excelPath)} (headerRow=${hasExplicitHeader ? headerRowIdx + 1 : "none"})`);
@@ -438,8 +509,14 @@ async function syncExcelHiringHackathons() {
       );
 
       const officialUrl = sanitizeUrl(extracted.officialRegistrationUrl);
-      const regStart = isAnnounced && extracted.registrationStartDate ? String(extracted.registrationStartDate) : null;
-      const regEnd = isAnnounced && extracted.registrationEndDate ? String(extracted.registrationEndDate) : null;
+      const regStart =
+        isAnnounced && extracted.registrationStartDate
+          ? String(extracted.registrationStartDate)
+          : null;
+      const regEnd =
+        isAnnounced && extracted.registrationEndDate
+          ? String(extracted.registrationEndDate)
+          : null;
 
       const activeRound = rounds.find(
         (r) => r.status === "ongoing" || r.status === "upcoming"
