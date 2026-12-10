@@ -198,8 +198,9 @@ function classifyRounds(rounds, isAnnounced, todayIso) {
 async function callGeminiWithFallback(prompt, apiKey) {
   const cleanKey = String(apiKey || "").trim();
   const candidates = [
-    { version: "v1beta", model: "gemini-2.5-flash" },
-    { version: "v1beta", model: "gemini-2.5-flash-lite" },
+    { version: "v1beta", model: "gemini-3.5-flash-lite" },
+    { version: "v1beta", model: "gemini-4-hydrogen" },
+    { version: "v1beta", model: "gemini-3.6-flash" },
   ];
 
   const apiHost = ["https:", "", "generativelanguage.googleapis.com"].join("/");
@@ -345,8 +346,8 @@ function resolveHiringExcelPath() {
     return process.env.HACKATHONS_EXCEL_PATH;
   }
   const candidates = [
-    path.join(__dirname, "assets", "hiringhackathons.xlsx"),
     path.join(__dirname, "..", "assets", "hiringhackathons.xlsx"),
+    path.join(__dirname, "assets", "hiringhackathons.xlsx"),
     path.join(__dirname, "hiringhackathons.xlsx"),
     path.join(__dirname, "..", "Hiring_Hackathons_Corrected.xlsx"),
   ];
