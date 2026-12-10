@@ -215,56 +215,63 @@ function classifyRounds(rounds, isAnnounced, todayIso) {
 }
 
 async function fetchWebContext(rawTitle, companyName) {
-  const query = `${rawTitle} ${companyName || ""} hiring hackathon 2026 2027 registration dates rounds`.trim();
-  const ddgUrl = `https://lite.duckduckgo.com/lite/?q=${encodeURIComponent(query)}`;
+  const query = `${rawTitle} ${companyName || ""} 2026 2027 registration dates rounds`.trim();
 
-  try {
-    const res = await axios.get(ddgUrl, {
-      timeout: 15000,
-      headers: {
-        "User-Agent":
-          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-        Accept: "text/html,application/xhtml+xml",
-      },
-    });
-
-    const html = String(res.data || "");
-    const results = [];
-
-    const linkRegex = /<a[^>]+class=['"]result-link['"][^>]+href=['"]([^'"]+)['"][^>]*>([\s\S]*?)<\/a>/gi;
-    const snippetRegex = /<td[^>]+class=['"]result-snippet['"][^>]*>([\s\S]*?)<\/td>/gi;
-
-    const links = [];
-    let m;
-    while ((m = linkRegex.exec(html)) !== null && links.length < 6) {
-      let href = m[1];
-      if (href.includes("uddg=")) {
-        const uMatch = href.match(/uddg=([^&]+)/);
-        if (uMatch) href = decodeURIComponent(uMatch[1]);
-      }
-      links.push({ url: sanitizeUrl(href), title: cleanHtml(m[2]) });
+  if (process.env.SERPER_API_KEY) {
+    try {
+      const res = await axios.post(
+        "https://google.serper.dev/search",
+        { q: query, num: 6 },
+        {
+          timeout: 15000,
+          headers: {
+            "X-API-KEY": String(process.env.SERPER_API_KEY).trim(),
+            "Content-Type": "application/json",
+          },
+        }
+      );
+      const organic = Array.isArray(res.data?.organic) ? res.data.organic : [];
+      return organic
+        .slice(0, 6)
+        .map((item, idx) => {
+          const title = cleanHtml(item.title || "");
+          const url = sanitizeUrl(item.link || "");
+          const snippet = cleanHtml(item.snippet || "");
+          return `[${idx + 1}] Title: ${title}\nURL: ${url}\nSnippet: ${snippet}`;
+        })
+        .join("\n\n");
+    } catch (err) {
+      console.warn(`Serper search warning for "${rawTitle}": ${err.message}`);
     }
-
-    const snippets = [];
-    while ((m = snippetRegex.exec(html)) !== null && snippets.length < 6) {
-      snippets.push(cleanHtml(m[1]));
-    }
-
-    for (let i = 0; i < Math.max(links.length, snippets.length); i++) {
-      const item = links[i] || { url: "", title: "" };
-      const snip = snippets[i] || "";
-      if (item.title || snip) {
-        results.push(
-          `[${i + 1}] Title: ${item.title}\nURL: ${item.url}\nSnippet: ${snip}`
-        );
-      }
-    }
-
-    return results.join("\n\n");
-  } catch (err) {
-    console.warn(`Web search fetch warning for "${rawTitle}": ${err.message}`);
-    return "";
   }
+
+  if (process.env.TAVILY_API_KEY) {
+    try {
+      const res = await axios.post(
+        "https://api.tavily.com/search",
+        {
+          api_key: String(process.env.TAVILY_API_KEY).trim(),
+          query,
+          max_results: 6,
+        },
+        { timeout: 15000 }
+      );
+      const list = Array.isArray(res.data?.results) ? res.data.results : [];
+      return list
+        .slice(0, 6)
+        .map((item, idx) => {
+          const title = cleanHtml(item.title || "");
+          const url = sanitizeUrl(item.url || "");
+          const snippet = cleanHtml(item.content || "");
+          return `[${idx + 1}] Title: ${title}\nURL: ${url}\nSnippet: ${snippet}`;
+        })
+        .join("\n\n");
+    } catch (err) {
+      console.warn(`Tavily search warning for "${rawTitle}": ${err.message}`);
+    }
+  }
+
+  return "";
 }
 
 async function callGeminiStandard(prompt, apiKey) {
@@ -302,7 +309,7 @@ async function callGeminiStandard(prompt, apiKey) {
         err.response?.data?.error?.message || err.message || "Unknown error";
       lastErr = new Error(`[${model} / ${status || "ERR"}] ${apiMsg}`);
 
-      if (status === 404 || status === 429) {
+      if (status === 404 || status === 429 || status === 503) {
         continue;
       }
 
@@ -341,12 +348,12 @@ function buildFallbackFromRow(rawTitle, companyName, webContext) {
     registrationStartDate: null,
     registrationEndDate: null,
     registrationOpen: false,
-    possibleDateWindow: "Expected annual hiring cycle (dates pending verification)",
+    possibleDateWindow: "Pending live verification (configure SERPER_API_KEY or TAVILY_API_KEY)",
     eligibility: "",
     hiringOutcome: "",
     highlights: [
       `Organized by ${organizer}`,
-      discoveredUrl ? `Reference portal: ${discoveredUrl}` : "Official schedule pending",
+      discoveredUrl ? `Reference portal: ${discoveredUrl}` : "Official dates not yet verified",
     ],
     rounds: [],
   };
@@ -363,12 +370,12 @@ async function verifyHiringHackathonLive(rawTitle, companyName, historicalRounds
   const prompt = [
     `Today's exact date is ${todayIso}.`,
     `Analyze the latest 2026–2027 edition of the hiring hackathon "${rawTitle}" organized by "${companyName || "Unknown Organizer"}".`,
-    `Live Web Search Results:\n${webContext || "(No live web snippets returned; use verified annual cycle knowledge without inventing false exact dates.)"}`,
+    `Live Web Search Results:\n${webContext || "(No live search API key configured or no snippets returned; do NOT guess exact dates when unverified.)"}`,
     `Historical Cycle Rounds: ${JSON.stringify(historicalRounds)}`,
     "Strict Rules:",
-    "1. Determine if the current or upcoming 2026/2027 edition is OFFICIALLY ANNOUNCED based on the search results and official cycle.",
-    "2. If OFFICIALLY ANNOUNCED: set isOfficiallyAnnounced = true, extract exact officialRegistrationUrl (prefer official company/Unstop/HackerEarth/Devfolio URL from the snippets), registrationStartDate (YYYY-MM-DD or null), registrationEndDate (YYYY-MM-DD or null), registrationOpen (true/false), eligibility, hiringOutcome, 2 to 4 crisp highlights, and ALL process phases/rounds in chronological order (including registration, submission, shortlisting, and hackathon rounds) with exact ISO dates (YYYY-MM-DD) for startDate and endDate plus step-by-step details.",
-    "3. If STILL NOT OFFICIALLY ANNOUNCED: set isOfficiallyAnnounced = false, registrationStartDate = null, registrationEndDate = null, registrationOpen = false, provide a realistic possibleDateWindow based on past editions (e.g., 'Expected Jul – Sep 2027' or 'Usually Jan – Feb 2027'), and list typical expected stages (registration, submission, shortlisting, rounds) with null dates and process details.",
+    "1. Only mark isOfficiallyAnnounced = true when the search results or verified cycle clearly show an active/current/upcoming 2026/2027 edition with concrete dates or official portal details.",
+    "2. If OFFICIALLY ANNOUNCED: set isOfficiallyAnnounced = true, extract exact officialRegistrationUrl, registrationStartDate (YYYY-MM-DD or null), registrationEndDate (YYYY-MM-DD or null), registrationOpen (true/false), eligibility, hiringOutcome, 2 to 4 crisp highlights, and ALL process phases/rounds in chronological order (registration, submission, shortlisting, and hackathon rounds) with ISO dates (YYYY-MM-DD) when known.",
+    "3. If NOT OFFICIALLY ANNOUNCED or unverified: set isOfficiallyAnnounced = false, registrationStartDate = null, registrationEndDate = null, registrationOpen = false, provide a realistic possibleDateWindow based on known cycle windows, and list expected stages with null dates when exact dates are not confirmed.",
     '4. Output ONLY raw JSON matching: {"title":"string","organizer":"string","isOfficiallyAnnounced":true,"officialRegistrationUrl":"string or null","registrationStartDate":"YYYY-MM-DD or null","registrationEndDate":"YYYY-MM-DD or null","registrationOpen":true,"possibleDateWindow":"string","eligibility":"string","hiringOutcome":"string","highlights":["string"],"rounds":[{"name":"string","phase":"registration|submission|shortlisting|hackathon_round","startDate":"YYYY-MM-DD or null","endDate":"YYYY-MM-DD or null","details":"string"}]}',
   ].join("\n");
 
@@ -376,9 +383,9 @@ async function verifyHiringHackathonLive(rawTitle, companyName, historicalRounds
     const rawText = await callGeminiStandard(prompt, apiKey);
     return extractJsonObject(rawText);
   } catch (apiErr) {
-    if (/429|quota/i.test(apiErr.message)) {
+    if (/429|503|quota|high demand|timeout/i.test(apiErr.message)) {
       console.warn(
-        `Rate limit hit for "${rawTitle}" (${companyName || "n/a"}); using web-context fallback.`
+        `Fallback used for "${rawTitle}" (${companyName || "n/a"}): ${apiErr.message}`
       );
       return buildFallbackFromRow(rawTitle, companyName, webContext);
     }
@@ -522,15 +529,14 @@ async function syncExcelHiringHackathons() {
       const activeRound = rounds.find(
         (r) => r.status === "ongoing" || r.status === "upcoming"
       );
-      const fallbackDeadline = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000);
-      const targetDeadline =
+      const parsedEnd =
         isAnnounced && (activeRound?.endDate || regEnd)
           ? new Date(activeRound?.endDate || regEnd)
-          : fallbackDeadline;
-      const targetStart =
+          : null;
+      const parsedStart =
         isAnnounced && (regStart || activeRound?.startDate)
           ? new Date(regStart || activeRound?.startDate)
-          : new Date();
+          : null;
 
       const docData = {
         title: extracted.title || rawTitle,
@@ -555,12 +561,14 @@ async function syncExcelHiringHackathons() {
         mode: "ONLINE",
         prize: extracted.hiringOutcome || "Full-Time Hiring / PPO Opportunity",
         prizeValue: 100000,
-        deadline: admin.firestore.Timestamp.fromDate(
-          isNaN(targetDeadline.getTime()) ? fallbackDeadline : targetDeadline
-        ),
-        startDate: admin.firestore.Timestamp.fromDate(
-          isNaN(targetStart.getTime()) ? new Date() : targetStart
-        ),
+        deadline:
+          parsedEnd && !isNaN(parsedEnd.getTime())
+            ? admin.firestore.Timestamp.fromDate(parsedEnd)
+            : null,
+        startDate:
+          parsedStart && !isNaN(parsedStart.getTime())
+            ? admin.firestore.Timestamp.fromDate(parsedStart)
+            : null,
         isInternational: false,
         isRecurring: true,
         tags: Array.from(
@@ -621,10 +629,8 @@ async function syncExcelHiringHackathons() {
           mode: "ONLINE",
           prize: "Full-Time Hiring / PPO Opportunity",
           prizeValue: 100000,
-          deadline: admin.firestore.Timestamp.fromDate(
-            new Date(Date.now() + 30 * 24 * 60 * 60 * 1000)
-          ),
-          startDate: admin.firestore.Timestamp.fromDate(new Date()),
+          deadline: null,
+          startDate: null,
           isInternational: false,
           isRecurring: true,
           tags: ["Hiring Hackathon", "India", "Expected Soon"],
