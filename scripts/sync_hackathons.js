@@ -500,16 +500,18 @@ async function syncExcelHiringHackathons() {
 }
 
 async function fetchDevpostPage(queryString) {
-  const fullUrl = `[https://devpost.com/api/hackathons?$](https://devpost.com/api/hackathons?$){queryString}`;
-  const response = await axios.get(fullUrl, {
+  const fullUrl = "[https://devpost.com/api/hackathons](https://devpost.com/api/hackathons)?" + queryString;
+  const response = await fetch(fullUrl, {
     headers: {
       "User-Agent": "Mozilla/5.0",
       Accept: "application/json",
     },
-    responseType: "json",
-    timeout: 20000,
   });
-  return response.data?.hackathons || [];
+  if (!response.ok) {
+    throw new Error(`HTTP ${response.status} from Devpost`);
+  }
+  const data = await response.json();
+  return data?.hackathons || [];
 }
 
 async function syncTamilNaduAndIndiaAdditive() {
