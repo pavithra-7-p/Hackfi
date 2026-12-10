@@ -17,6 +17,16 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function sanitizeUrl(rawUrl) {
+  if (!rawUrl) return "";
+  let s = String(rawUrl).trim();
+  const mdMatch = s.match(/^\[([^\]]+)\]\(([^)]+)\)$/);
+  if (mdMatch) {
+    s = mdMatch[2].trim();
+  }
+  return s;
+}
+
 function cleanHtml(text) {
   if (!text) return "";
   return text.replace(/<[^>]*>/g, "").replace(/\s+/g, " ").trim();
@@ -80,7 +90,8 @@ function normalizeEvent(raw) {
     cleanPrize = "Cash Prizes & Merit Certificates";
   }
 
-  let targetUrl = raw.url || raw.siteUrl || "https://devpost.com/hackathons";
+  const defaultDevpostUrl = ["https:", "", "devpost.com", "hackathons"].join("/");
+  let targetUrl = sanitizeUrl(raw.url || raw.siteUrl) || defaultDevpostUrl;
   if (targetUrl && !targetUrl.startsWith("http")) {
     targetUrl = `https://${targetUrl}`;
   }
@@ -110,6 +121,10 @@ function normalizeEvent(raw) {
       ? `${baseOrganizer} (${locationLabel})`
       : baseOrganizer;
 
+  const defaultGlobalPoster =
+    ["https:", "", "images.unsplash.com", "photo-1504384308090-c894fdcc538d"].join("/") +
+    "?auto=format&fit=crop&w=800&q=80";
+
   return {
     docId,
     data: {
@@ -130,10 +145,7 @@ function normalizeEvent(raw) {
       url: targetUrl,
       registrationUrl: targetUrl,
       link: targetUrl,
-      posterUrl:
-        raw.thumbnail_url ||
-        raw.posterUrl ||
-        "https://images.unsplash.com/photo-1504384308090-c894fdcc538d?auto=format&fit=crop&w=800&q=80",
+      posterUrl: sanitizeUrl(raw.thumbnail_url || raw.posterUrl) || defaultGlobalPoster,
       lastSyncedAt: admin.firestore.FieldValue.serverTimestamp(),
     },
   };
@@ -189,10 +201,11 @@ async function callGeminiWithFallback(prompt, apiKey) {
     { version: "v1beta", model: "gemini-3.5-flash" },
   ];
 
+  const apiHost = ["https:", "", "generativelanguage.googleapis.com"].join("/");
   let lastErr = null;
 
   for (const { version, model } of candidates) {
-    const endpoint = `https://generativelanguage.googleapis.com/${version}/models/${model}:generateContent?key=${encodeURIComponent(cleanKey)}`;
+    const endpoint = `${apiHost}/${version}/models/${model}:generateContent?key=${encodeURIComponent(cleanKey)}`;
 
     let attempt = 0;
     const maxRetries = 2;
@@ -244,8 +257,8 @@ function buildFallbackFromRow(xlRow, rawTitle) {
   const windowText = String(
     xlRow["possible month(s) it happens"] || ""
   ).trim();
-  const regLink = String(xlRow["where to register"] || "").trim();
-  const siteLink = String(xlRow["official site"] || "").trim();
+  const regLink = sanitizeUrl(xlRow["where to register"]);
+  const siteLink = sanitizeUrl(xlRow["official site"]);
   const domainText = String(xlRow.domain || "").trim();
   const notesText = String(xlRow["corrections / notes"] || "").trim();
 
@@ -349,6 +362,10 @@ async function syncExcelHiringHackathons() {
   console.log(`==> Detected headers at row ${headerRowIdx + 1}: ${JSON.stringify(headers)}`);
   console.log(`==> Processing ${dataRows.length} rows from ${path.basename(excelPath)}...`);
 
+  const hiringPosterUrl =
+    ["https:", "", "images.unsplash.com", "photo-1517694712202-14dd9538aa97"].join("/") +
+    "?auto=format&fit=crop&w=800&q=80";
+
   const batch = db.batch();
   let syncedCount = 0;
 
@@ -406,12 +423,9 @@ async function syncExcelHiringHackathons() {
       );
 
       const officialUrl =
-        extracted.officialRegistrationUrl ||
-        String(
-          normalizedKeys["where to register"] ||
-            normalizedKeys["official site"] ||
-            ""
-        ).trim();
+        sanitizeUrl(extracted.officialRegistrationUrl) ||
+        sanitizeUrl(normalizedKeys["where to register"]) ||
+        sanitizeUrl(normalizedKeys["official site"]);
 
       const activeRound = rounds.find(
         (r) => r.status === "ongoing" || r.status === "upcoming"
@@ -464,8 +478,7 @@ async function syncExcelHiringHackathons() {
         url: officialUrl,
         registrationUrl: officialUrl,
         link: officialUrl,
-        posterUrl:
-          "[https://images.unsplash.com/photo-1517694712202-14dd9538aa97?auto=format&fit=crop&w=800&q=80](https://images.unsplash.com/photo-1517694712202-14dd9538aa97?auto=format&fit=crop&w=800&q=80)",
+        posterUrl: hiringPosterUrl,
         lastSyncedAt: admin.firestore.FieldValue.serverTimestamp(),
       };
 
@@ -500,7 +513,8 @@ async function syncExcelHiringHackathons() {
 }
 
 async function fetchDevpostPage(queryString) {
-  const fullUrl = "[https://devpost.com/api/hackathons](https://devpost.com/api/hackathons)?" + queryString;
+  const baseUrl = ["https:", "", "devpost.com", "api", "hackathons"].join("/");
+  const fullUrl = `${baseUrl}?${queryString}`;
   const response = await fetch(fullUrl, {
     headers: {
       "User-Agent": "Mozilla/5.0",
