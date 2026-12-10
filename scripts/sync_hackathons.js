@@ -7,9 +7,11 @@ const XLSX = require("xlsx");
 
 const serviceAccount = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT);
 
-admin.initializeApp({
-  credential: admin.credential.cert(serviceAccount),
-});
+if (!admin.apps.length) {
+  admin.initializeApp({
+    credential: admin.credential.cert(serviceAccount),
+  });
+}
 
 const db = admin.firestore();
 
@@ -198,7 +200,6 @@ async function callGeminiWithFallback(prompt, apiKey) {
   const candidates = [
     { version: "v1beta", model: "gemini-2.5-flash" },
     { version: "v1beta", model: "gemini-2.5-flash-lite" },
-    { version: "v1beta", model: "gemini-3.5-flash" },
   ];
 
   const apiHost = ["https:", "", "generativelanguage.googleapis.com"].join("/");
@@ -218,11 +219,10 @@ async function callGeminiWithFallback(prompt, apiKey) {
             contents: [{ parts: [{ text: prompt }] }],
             tools: [{ google_search: {} }],
             generationConfig: {
-              responseMimeType: "application/json",
               temperature: 0.1,
             },
           },
-          { timeout: 30000 }
+          { timeout: 35000 }
         );
         return res.data?.candidates?.[0]?.content?.parts?.[0]?.text || "{}";
       } catch (err) {
@@ -250,17 +250,37 @@ async function callGeminiWithFallback(prompt, apiKey) {
   throw lastErr || new Error("No Gemini model endpoint returned a valid response.");
 }
 
+function extractJsonObject(rawText) {
+  const cleaned = String(rawText || "")
+    .replace(/^```json\s*/i, "")
+    .replace(/^```\s*/i, "")
+    .replace(/\s*```$/i, "")
+    .trim();
+
+  const firstBrace = cleaned.indexOf("{");
+  const lastBrace = cleaned.lastIndexOf("}");
+  if (firstBrace !== -1 && lastBrace !== -1 && lastBrace > firstBrace) {
+    return JSON.parse(cleaned.slice(firstBrace, lastBrace + 1));
+  }
+  return JSON.parse(cleaned);
+}
+
 function buildFallbackFromRow(xlRow, rawTitle) {
   const statusText = String(
-    xlRow["latest edition / status (as of 8 dec 2026)"] || ""
+    xlRow["latest edition / status (as of 8 dec 2026)"] ||
+      xlRow.status ||
+      ""
   ).trim();
   const windowText = String(
-    xlRow["possible month(s) it happens"] || ""
+    xlRow["possible month(s) it happens"] ||
+      xlRow["possible window"] ||
+      xlRow.window ||
+      ""
   ).trim();
-  const regLink = sanitizeUrl(xlRow["where to register"]);
-  const siteLink = sanitizeUrl(xlRow["official site"]);
-  const domainText = String(xlRow.domain || "").trim();
-  const notesText = String(xlRow["corrections / notes"] || "").trim();
+  const regLink = sanitizeUrl(xlRow["where to register"] || xlRow.url || xlRow.link);
+  const siteLink = sanitizeUrl(xlRow["official site"] || xlRow.website);
+  const domainText = String(xlRow.domain || xlRow.organizer || "").trim();
+  const notesText = String(xlRow["corrections / notes"] || xlRow.notes || "").trim();
 
   const urlCandidate = regLink || siteLink;
   const officialRegistrationUrl = /^https?:\/\//i.test(urlCandidate)
@@ -280,7 +300,7 @@ function buildFallbackFromRow(xlRow, rawTitle) {
     isOfficiallyAnnounced,
     officialRegistrationUrl,
     registrationOpen: isOfficiallyAnnounced,
-    possibleDateWindow: windowText || statusText || "Dates not yet announced",
+    possibleDateWindow: windowText || statusText || "Expected window TBA",
     eligibility: "",
     hiringOutcome: "",
     highlights,
@@ -295,25 +315,20 @@ async function verifyHiringHackathonLive(xlRow, historicalRounds, todayIso, rawT
   }
 
   const prompt = [
-    `Today's date is ${todayIso}.`,
-    "Check the live official website and official announcements for this hiring hackathon:",
-    `Excel Row: ${JSON.stringify(xlRow)}`,
+    `Today's exact date is ${todayIso}.`,
+    `Search the live web for the latest 2026–2027 edition of this hiring hackathon: "${rawTitle}".`,
+    `Additional spreadsheet context (if any): ${JSON.stringify(xlRow)}`,
     `Historical Cycle Rounds: ${JSON.stringify(historicalRounds)}`,
-    "Rules:",
-    "1. Determine if the current or upcoming edition is OFFICIALLY ANNOUNCED on the official website.",
-    "2. If OFFICIALLY ANNOUNCED: set isOfficiallyAnnounced = true, extract exact officialRegistrationUrl, registrationOpen (true/false), eligibility, hiringOutcome, 3 to 5 key highlights, and all rounds with ISO dates (YYYY-MM-DD) and details.",
-    "3. If STILL NOT ANNOUNCED: set isOfficiallyAnnounced = false, estimate possibleDateWindow from historical cycle dates or prior editions, and include expected stage names with null dates.",
-    'Return ONLY valid JSON matching: {"title":"string","organizer":"string","isOfficiallyAnnounced":true,"officialRegistrationUrl":"string or null","registrationOpen":true,"possibleDateWindow":"string","eligibility":"string","hiringOutcome":"string","highlights":["string"],"rounds":[{"name":"string","startDate":"YYYY-MM-DD or null","endDate":"YYYY-MM-DD or null","details":"string"}]}',
+    "Strict Rules:",
+    "1. Determine if the current or upcoming 2026/2027 edition is OFFICIALLY ANNOUNCED on the official website or official portal.",
+    "2. If OFFICIALLY ANNOUNCED: set isOfficiallyAnnounced = true, extract exact officialRegistrationUrl, registrationOpen (true/false), eligibility, hiringOutcome, 2 to 4 crisp highlights (no old 2024 notes), and ALL rounds with exact ISO dates (YYYY-MM-DD) for startDate and endDate plus round details.",
+    "3. If STILL NOT OFFICIALLY ANNOUNCED: set isOfficiallyAnnounced = false, provide a realistic possibleDateWindow based on past editions (e.g., 'Expected Jan – Feb 2027' or 'Usually July – September'), and include expected stage names with null dates.",
+    '4. Output ONLY raw JSON (no markdown fences, no commentary) matching: {"title":"string","organizer":"string","isOfficiallyAnnounced":true,"officialRegistrationUrl":"string or null","registrationOpen":true,"possibleDateWindow":"string","eligibility":"string","hiringOutcome":"string","highlights":["string"],"rounds":[{"name":"string","startDate":"YYYY-MM-DD or null","endDate":"YYYY-MM-DD or null","details":"string"}]}',
   ].join("\n");
 
   try {
     const rawText = await callGeminiWithFallback(prompt, apiKey);
-    const cleaned = rawText
-      .replace(/^```json\s*/i, "")
-      .replace(/^```\s*/i, "")
-      .replace(/\s*```$/i, "")
-      .trim();
-    return JSON.parse(cleaned);
+    return extractJsonObject(rawText);
   } catch (apiErr) {
     if (/429|quota/i.test(apiErr.message)) {
       console.warn(
@@ -325,10 +340,21 @@ async function verifyHiringHackathonLive(xlRow, historicalRounds, todayIso, rawT
   }
 }
 
+function resolveHiringExcelPath() {
+  if (process.env.HACKATHONS_EXCEL_PATH && fs.existsSync(process.env.HACKATHONS_EXCEL_PATH)) {
+    return process.env.HACKATHONS_EXCEL_PATH;
+  }
+  const candidates = [
+    path.join(__dirname, "assets", "hiringhackathons.xlsx"),
+    path.join(__dirname, "..", "assets", "hiringhackathons.xlsx"),
+    path.join(__dirname, "hiringhackathons.xlsx"),
+    path.join(__dirname, "..", "Hiring_Hackathons_Corrected.xlsx"),
+  ];
+  return candidates.find((p) => fs.existsSync(p)) || candidates[0];
+}
+
 async function syncExcelHiringHackathons() {
-  const excelPath =
-    process.env.HACKATHONS_EXCEL_PATH ||
-    path.join(__dirname, "..", "Hiring_Hackathons_Corrected.xlsx");
+  const excelPath = resolveHiringExcelPath();
 
   if (!fs.existsSync(excelPath)) {
     console.log(`No Excel file found at ${excelPath}; skipping Excel hiring sync.`);
@@ -344,23 +370,29 @@ async function syncExcelHiringHackathons() {
     return;
   }
 
-  let headerRowIdx = 0;
+  // Support both 1-column (just Hackathon Name) and multi-column sheets
+  const headerKeywords = ["event", "name", "hackathon", "title", "organizer", "company", "domain"];
+  let headerRowIdx = -1;
   for (let i = 0; i < Math.min(matrix.length, 5); i++) {
-    const nonEmptyCount = matrix[i].filter((cell) => String(cell).trim() !== "").length;
-    if (nonEmptyCount >= 2) {
+    const cells = matrix[i].map((c) => String(c).trim().toLowerCase()).filter(Boolean);
+    if (cells.some((c) => headerKeywords.some((kw) => c === kw || c.includes(kw)))) {
       headerRowIdx = i;
       break;
     }
   }
 
-  const headers = matrix[headerRowIdx].map((h) => String(h).trim());
-  const dataRows = matrix.slice(headerRowIdx + 1);
+  const hasExplicitHeader = headerRowIdx !== -1;
+  const headers = hasExplicitHeader
+    ? matrix[headerRowIdx].map((h) => String(h).trim())
+    : ["hackathon", "organizer"];
+  const dataRows = hasExplicitHeader ? matrix.slice(headerRowIdx + 1) : matrix;
+
   const todayIso = new Date().toISOString().slice(0, 10);
   const rowDelayMs = Number(process.env.GEMINI_ROW_DELAY_MS || 4500);
   const forceResync = process.env.FORCE_RESYNC === "true";
 
-  console.log(`==> Detected headers at row ${headerRowIdx + 1}: ${JSON.stringify(headers)}`);
-  console.log(`==> Processing ${dataRows.length} rows from ${path.basename(excelPath)}...`);
+  console.log(`==> Reading ${path.basename(excelPath)} (headerRow=${hasExplicitHeader ? headerRowIdx + 1 : "none"})`);
+  console.log(`==> Processing ${dataRows.length} rows...`);
 
   const hiringPosterUrl =
     ["https:", "", "images.unsplash.com", "photo-1517694712202-14dd9538aa97"].join("/") +
@@ -383,6 +415,7 @@ async function syncExcelHiringHackathons() {
         normalizedKeys.name ||
         normalizedKeys.hackathon ||
         normalizedKeys.title ||
+        rowArr[0] ||
         ""
     ).trim();
 
@@ -400,6 +433,7 @@ async function syncExcelHiringHackathons() {
       if (!forceResync && existingSnap.exists) {
         const lastSynced = existingSnap.data()?.lastSyncedAt?.toDate?.();
         if (lastSynced && lastSynced.toISOString().slice(0, 10) === todayIso) {
+          console.log(`• Already synced today: ${rawTitle}`);
           continue;
         }
       }
@@ -409,6 +443,7 @@ async function syncExcelHiringHackathons() {
         ? histSnap.data().rounds || []
         : [];
 
+      console.log(`🔍 Fetching live status for: ${rawTitle}...`);
       const extracted = await verifyHiringHackathonLive(
         normalizedKeys,
         historicalRounds,
@@ -440,7 +475,7 @@ async function syncExcelHiringHackathons() {
         title: extracted.title || rawTitle,
         organizer:
           extracted.organizer ||
-          String(normalizedKeys.domain || "").trim() ||
+          String(normalizedKeys.domain || normalizedKeys.organizer || "").trim() ||
           rawTitle,
         category: "Hiring Hackathon",
         isHiringHackathon: true,
@@ -496,6 +531,9 @@ async function syncExcelHiringHackathons() {
         );
       }
 
+      console.log(
+        `✔ Prepared ${docData.title} [${docData.announcementStatus}] (${rounds.length} rounds)`
+      );
       syncedCount++;
     } catch (rowErr) {
       console.warn(`Skipping row "${rawTitle}": ${rowErr.message}`);
