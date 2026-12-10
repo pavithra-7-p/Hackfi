@@ -192,10 +192,7 @@ async function callGeminiWithFallback(prompt, apiKey) {
   let lastErr = null;
 
   for (const { version, model } of candidates) {
-    const urlObj = new URL(
-      `https://generativelanguage.googleapis.com/${version}/models/${model}:generateContent`
-    );
-    urlObj.searchParams.set("key", cleanKey);
+    const endpoint = `https://generativelanguage.googleapis.com/${version}/models/${model}:generateContent?key=${encodeURIComponent(cleanKey)}`;
 
     let attempt = 0;
     const maxRetries = 2;
@@ -203,7 +200,7 @@ async function callGeminiWithFallback(prompt, apiKey) {
     while (attempt <= maxRetries) {
       try {
         const res = await axios.post(
-          urlObj.toString(),
+          endpoint,
           {
             contents: [{ parts: [{ text: prompt }] }],
             tools: [{ google_search: {} }],
@@ -222,7 +219,7 @@ async function callGeminiWithFallback(prompt, apiKey) {
         lastErr = new Error(`[${model} / ${status || "ERR"}] ${apiMsg}`);
 
         if (status === 429 && attempt < maxRetries) {
-          const waitMs = (attempt + 1) * 8000;
+          const waitMs = (attempt + 1) * 20000;
           await sleep(waitMs);
           attempt++;
           continue;
@@ -346,7 +343,8 @@ async function syncExcelHiringHackathons() {
   const headers = matrix[headerRowIdx].map((h) => String(h).trim());
   const dataRows = matrix.slice(headerRowIdx + 1);
   const todayIso = new Date().toISOString().slice(0, 10);
-  const rowDelayMs = Number(process.env.GEMINI_ROW_DELAY_MS || 2200);
+  const rowDelayMs = Number(process.env.GEMINI_ROW_DELAY_MS || 4500);
+  const forceResync = process.env.FORCE_RESYNC === "true";
 
   console.log(`==> Detected headers at row ${headerRowIdx + 1}: ${JSON.stringify(headers)}`);
   console.log(`==> Processing ${dataRows.length} rows from ${path.basename(excelPath)}...`);
@@ -380,6 +378,14 @@ async function syncExcelHiringHackathons() {
         .digest("hex")
         .slice(0, 16);
       const docId = `hiring-${hashId}`;
+
+      const existingSnap = await db.collection("hackathons").doc(docId).get();
+      if (!forceResync && existingSnap.exists) {
+        const lastSynced = existingSnap.data()?.lastSyncedAt?.toDate?.();
+        if (lastSynced && lastSynced.toISOString().slice(0, 10) === todayIso) {
+          continue;
+        }
+      }
 
       const histSnap = await db.collection("hackathon_history").doc(docId).get();
       const historicalRounds = histSnap.exists
@@ -493,16 +499,17 @@ async function syncExcelHiringHackathons() {
   console.log(`✔ Synced ${syncedCount} Excel hiring hackathons to Firestore.`);
 }
 
-function buildDevpostUrl(paramsObj) {
-  const urlObj = new URL("[https://devpost.com/api/hackathons](https://devpost.com/api/hackathons)");
-  Object.entries(paramsObj).forEach(([key, val]) => {
-    if (Array.isArray(val)) {
-      val.forEach((v) => urlObj.searchParams.append(key, v));
-    } else if (val !== undefined && val !== null) {
-      urlObj.searchParams.set(key, String(val));
-    }
+async function fetchDevpostPage(queryString) {
+  const fullUrl = `[https://devpost.com/api/hackathons?$](https://devpost.com/api/hackathons?$){queryString}`;
+  const response = await axios.get(fullUrl, {
+    headers: {
+      "User-Agent": "Mozilla/5.0",
+      Accept: "application/json",
+    },
+    responseType: "json",
+    timeout: 20000,
   });
-  return urlObj.toString();
+  return response.data?.hackathons || [];
 }
 
 async function syncTamilNaduAndIndiaAdditive() {
@@ -513,15 +520,8 @@ async function syncTamilNaduAndIndiaAdditive() {
 
   for (const q of queries) {
     try {
-      const url = buildDevpostUrl({
-        search: q,
-        "status[]": ["upcoming", "open"],
-      });
-      const response = await axios.get(url, {
-        headers: { "User-Agent": "Mozilla/5.0" },
-        timeout: 20000,
-      });
-      const list = response.data?.hackathons || [];
+      const qs = `search=${encodeURIComponent(q)}&status%5B%5D=upcoming&status%5B%5D=open`;
+      const list = await fetchDevpostPage(qs);
 
       for (const rawItem of list) {
         if (!rawItem.id || seen.has(rawItem.id)) continue;
@@ -569,16 +569,9 @@ async function runAutoSync() {
   console.log("==> Running Autonomous Daily Hackathon Ingestion...");
 
   try {
-    const globalUrl = buildDevpostUrl({
-      "challenge_type[]": ["online"],
-      "status[]": ["upcoming", "open"],
-    });
-    const response = await axios.get(globalUrl, {
-      headers: { "User-Agent": "Mozilla/5.0" },
-      timeout: 20000,
-    });
-
-    const hackathonsList = response.data?.hackathons || [];
+    const hackathonsList = await fetchDevpostPage(
+      "challenge_type%5B%5D=online&status%5B%5D=upcoming&status%5B%5D=open"
+    );
     console.log(`Fetched ${hackathonsList.length} live hackathons.`);
 
     if (hackathonsList.length > 0) {
