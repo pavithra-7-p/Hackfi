@@ -32,6 +32,8 @@ function sanitizeUrl(rawUrl) {
 function cleanHtml(text) {
   if (!text) return "";
   return String(text)
+    .replace(/<script[\s\S]*?<\/script>/gi, " ")
+    .replace(/<style[\s\S]*?<\/style>/gi, " ")
     .replace(/<[^>]*>/g, " ")
     .replace(/&amp;/g, "&")
     .replace(/&quot;/g, '"')
@@ -174,11 +176,13 @@ function classifyStage(startDate, endDate, isAnnounced, todayIso) {
     } else {
       status = "upcoming";
     }
+  } else if (!isAnnounced && safeStart) {
+    status = "expected";
   }
 
   return {
-    startDate: isAnnounced ? safeStart : null,
-    endDate: isAnnounced ? safeEnd : null,
+    startDate: safeStart,
+    endDate: safeEnd,
     status,
   };
 }
@@ -214,8 +218,37 @@ function classifyRounds(rounds, isAnnounced, todayIso) {
   return { classified, overallStatus };
 }
 
-async function fetchWebContext(rawTitle, companyName) {
+async function fetchPageText(targetUrl) {
+  const cleanUrl = sanitizeUrl(targetUrl);
+  if (!cleanUrl) return "";
+
+  try {
+    const res = await axios.get(cleanUrl, {
+      timeout: 12000,
+      maxRedirects: 4,
+      headers: {
+        "User-Agent":
+          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+        Accept: "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+      },
+    });
+
+    const bodyText =
+      typeof res.data === "string"
+        ? cleanHtml(res.data)
+        : cleanHtml(JSON.stringify(res.data || ""));
+
+    if (!bodyText) return "";
+    return `Source URL: ${cleanUrl}\nContent: ${bodyText.slice(0, 3500)}`;
+  } catch (_) {
+    return "";
+  }
+}
+
+async function fetchWebContext(rawTitle, companyName, existingUrl = "") {
   const query = `${rawTitle} ${companyName || ""} 2026 2027 registration dates rounds`.trim();
+  const sections = [];
 
   if (process.env.SERPER_API_KEY) {
     try {
@@ -231,7 +264,7 @@ async function fetchWebContext(rawTitle, companyName) {
         }
       );
       const organic = Array.isArray(res.data?.organic) ? res.data.organic : [];
-      return organic
+      const snippets = organic
         .slice(0, 6)
         .map((item, idx) => {
           const title = cleanHtml(item.title || "");
@@ -240,12 +273,13 @@ async function fetchWebContext(rawTitle, companyName) {
           return `[${idx + 1}] Title: ${title}\nURL: ${url}\nSnippet: ${snippet}`;
         })
         .join("\n\n");
+      if (snippets) sections.push(snippets);
     } catch (err) {
       console.warn(`Serper search warning for "${rawTitle}": ${err.message}`);
     }
   }
 
-  if (process.env.TAVILY_API_KEY) {
+  if (sections.length === 0 && process.env.TAVILY_API_KEY) {
     try {
       const res = await axios.post(
         "https://api.tavily.com/search",
@@ -257,7 +291,7 @@ async function fetchWebContext(rawTitle, companyName) {
         { timeout: 15000 }
       );
       const list = Array.isArray(res.data?.results) ? res.data.results : [];
-      return list
+      const snippets = list
         .slice(0, 6)
         .map((item, idx) => {
           const title = cleanHtml(item.title || "");
@@ -266,12 +300,34 @@ async function fetchWebContext(rawTitle, companyName) {
           return `[${idx + 1}] Title: ${title}\nURL: ${url}\nSnippet: ${snippet}`;
         })
         .join("\n\n");
+      if (snippets) sections.push(snippets);
     } catch (err) {
       console.warn(`Tavily search warning for "${rawTitle}": ${err.message}`);
     }
   }
 
-  return "";
+  // Automatic free fallback: query Devpost public JSON API + existing known URL directly
+  const urlsToTry = new Set();
+  if (existingUrl) urlsToTry.add(existingUrl);
+  urlsToTry.add(
+    `https://devpost.com/api/hackathons?search=${encodeURIComponent(
+      `${rawTitle}${companyName || ""}`.trim()
+    )}`
+  );
+
+  const urlMatch = sections.join("\n").match(/URL:\s*(https?:\/\/[^\s]+)/i);
+  if (urlMatch?.[1]) {
+    urlsToTry.add(urlMatch[1]);
+  }
+
+  for (const u of Array.from(urlsToTry).slice(0, 2)) {
+    const pageText = await fetchPageText(u);
+    if (pageText) {
+      sections.push(pageText);
+    }
+  }
+
+  return sections.join("\n\n---\n\n").slice(0, 9000);
 }
 
 async function callGeminiStandard(prompt, apiKey) {
@@ -281,7 +337,6 @@ async function callGeminiStandard(prompt, apiKey) {
     { version: "v1beta", model: "gemini-3.6-flash" },
     { version: "v1beta", model: "gemini-3.5-flash-lite" },
     { version: "v1beta", model: "gemini-2.5-flash" },
-    { version: "v1beta", model: "gemini-2.5-flash-lite" },
   ];
 
   const apiHost = ["https:", "", "generativelanguage.googleapis.com"].join("/");
@@ -337,7 +392,9 @@ function extractJsonObject(rawText) {
 
 function buildFallbackFromRow(rawTitle, companyName, webContext) {
   const organizer = companyName || rawTitle;
-  const urlMatch = String(webContext || "").match(/URL:\s*(https?:\/\/[^\s]+)/i);
+  const urlMatch = String(webContext || "").match(
+    /(?:URL|Source URL):\s*(https?:\/\/[^\s]+)/i
+  );
   const discoveredUrl = urlMatch ? sanitizeUrl(urlMatch[1]) : "";
 
   return {
@@ -353,29 +410,37 @@ function buildFallbackFromRow(rawTitle, companyName, webContext) {
     hiringOutcome: "",
     highlights: [
       `Organized by ${organizer}`,
-      discoveredUrl ? `Official portal: ${discoveredUrl}` : "Check official portal for schedule updates",
+      discoveredUrl
+        ? `Official portal: ${discoveredUrl}`
+        : "Check official portal for schedule updates",
     ],
     rounds: [],
   };
 }
 
-async function verifyHiringHackathonLive(rawTitle, companyName, historicalRounds, todayIso) {
+async function verifyHiringHackathonLive(
+  rawTitle,
+  companyName,
+  historicalRounds,
+  todayIso,
+  existingUrl = ""
+) {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) {
     throw new Error("GEMINI_API_KEY secret is not configured.");
   }
 
-  const webContext = await fetchWebContext(rawTitle, companyName);
+  const webContext = await fetchWebContext(rawTitle, companyName, existingUrl);
 
   const prompt = [
     `Today's exact date is ${todayIso}.`,
     `Analyze the latest 2026–2027 edition of the hiring hackathon "${rawTitle}" organized by "${companyName || "Unknown Organizer"}".`,
-    `Live Web Search Results:\n${webContext || "(No live search snippets returned; do NOT guess exact dates when unverified.)"}`,
-    `Historical Cycle Rounds: ${JSON.stringify(historicalRounds)}`,
+    `Fetched Live Web & Portal Data:\n${webContext || "(No live web text fetched for this row; do NOT invent exact dates or fake deadlines.)"}`,
+    `Previously Stored Cycle Rounds: ${JSON.stringify(historicalRounds)}`,
     "Strict Rules:",
-    "1. Only mark isOfficiallyAnnounced = true when concrete dates or official portal details are present in the search results or verified cycle.",
-    "2. If OFFICIALLY ANNOUNCED: set isOfficiallyAnnounced = true, extract exact officialRegistrationUrl, registrationStartDate (YYYY-MM-DD or null), registrationEndDate (YYYY-MM-DD or null), registrationOpen (true/false), eligibility, hiringOutcome, 2 to 4 crisp highlights, and ALL process phases/rounds in chronological order (registration, submission, shortlisting, and hackathon rounds) with ISO dates (YYYY-MM-DD) when known.",
-    "3. If NOT OFFICIALLY ANNOUNCED or unverified: set isOfficiallyAnnounced = false, registrationStartDate = null, registrationEndDate = null, registrationOpen = false, provide a realistic possibleDateWindow based on known cycle windows, and list expected stages with null dates when exact dates are not confirmed.",
+    "1. Only mark isOfficiallyAnnounced = true when concrete dates or verified event details appear in the fetched live data or verified cycle data.",
+    "2. If OFFICIALLY ANNOUNCED: set isOfficiallyAnnounced = true, extract exact officialRegistrationUrl, registrationStartDate (YYYY-MM-DD or null), registrationEndDate (YYYY-MM-DD or null), registrationOpen (true/false), eligibility, hiringOutcome, 2 to 4 crisp highlights, and ALL process phases/rounds in chronological order (registration, submission, shortlisting, and hackathon rounds) with ISO dates (YYYY-MM-DD) and clear student-friendly process details.",
+    "3. If NOT OFFICIALLY ANNOUNCED or unverified: set isOfficiallyAnnounced = false, registrationStartDate = null, registrationEndDate = null, registrationOpen = false, keep unknown dates null, and only include stages/windows if supported by the fetched data or history.",
     '4. Output ONLY raw JSON matching: {"title":"string","organizer":"string","isOfficiallyAnnounced":true,"officialRegistrationUrl":"string or null","registrationStartDate":"YYYY-MM-DD or null","registrationEndDate":"YYYY-MM-DD or null","registrationOpen":true,"possibleDateWindow":"string","eligibility":"string","hiringOutcome":"string","highlights":["string"],"rounds":[{"name":"string","phase":"registration|submission|shortlisting|hackathon_round","startDate":"YYYY-MM-DD or null","endDate":"YYYY-MM-DD or null","details":"string"}]}',
   ].join("\n");
 
@@ -383,7 +448,7 @@ async function verifyHiringHackathonLive(rawTitle, companyName, historicalRounds
     const rawText = await callGeminiStandard(prompt, apiKey);
     return extractJsonObject(rawText);
   } catch (apiErr) {
-    if (/429|503|quota|high demand|timeout/i.test(apiErr.message)) {
+    if (/404|429|503|quota|high demand|timeout/i.test(apiErr.message)) {
       console.warn(
         `Fallback used for "${rawTitle}" (${companyName || "n/a"}): ${apiErr.message}`
       );
@@ -489,8 +554,16 @@ async function syncExcelHiringHackathons() {
 
     try {
       const existingSnap = await db.collection("hackathons").doc(docId).get();
+      const existingData = existingSnap.exists ? existingSnap.data() : null;
+      const existingUrl = sanitizeUrl(
+        existingData?.officialRegistrationUrl ||
+          existingData?.registrationUrl ||
+          existingData?.siteUrl ||
+          ""
+      );
+
       if (!forceResync && existingSnap.exists) {
-        const lastSynced = existingSnap.data()?.lastSyncedAt?.toDate?.();
+        const lastSynced = existingData?.lastSyncedAt?.toDate?.();
         if (lastSynced && lastSynced.toISOString().slice(0, 10) === todayIso) {
           console.log(`• Already synced today: ${rawTitle}`);
           continue;
@@ -507,7 +580,8 @@ async function syncExcelHiringHackathons() {
         rawTitle,
         companyName,
         historicalRounds,
-        todayIso
+        todayIso,
+        existingUrl
       );
       const isAnnounced = Boolean(extracted.isOfficiallyAnnounced);
       const { classified: rounds, overallStatus } = classifyRounds(
@@ -516,7 +590,7 @@ async function syncExcelHiringHackathons() {
         todayIso
       );
 
-      const officialUrl = sanitizeUrl(extracted.officialRegistrationUrl);
+      const officialUrl = sanitizeUrl(extracted.officialRegistrationUrl) || existingUrl;
       const regStart =
         isAnnounced && extracted.registrationStartDate
           ? String(extracted.registrationStartDate)
