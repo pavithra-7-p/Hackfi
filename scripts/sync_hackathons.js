@@ -231,7 +231,6 @@ async function fetchWebContext(rawTitle, companyName) {
     const html = String(res.data || "");
     const results = [];
 
-    // Extract result links + titles from DuckDuckGo Lite
     const linkRegex = /<a[^>]+class=['"]result-link['"][^>]+href=['"]([^'"]+)['"][^>]*>([\s\S]*?)<\/a>/gi;
     const snippetRegex = /<td[^>]+class=['"]result-snippet['"][^>]*>([\s\S]*?)<\/td>/gi;
 
@@ -271,9 +270,11 @@ async function fetchWebContext(rawTitle, companyName) {
 async function callGeminiStandard(prompt, apiKey) {
   const cleanKey = String(apiKey || "").trim();
   const candidates = [
-    { version: "v1beta", model: "gemini-2.5-flash-lite" },
+    { version: "v1beta", model: "gemini-3.8-flash" },
+    { version: "v1beta", model: "gemini-3.6-flash" },
+    { version: "v1beta", model: "gemini-3.5-flash-lite" },
     { version: "v1beta", model: "gemini-2.5-flash" },
-    { version: "v1beta", model: "gemini-2.0-flash" },
+    { version: "v1beta", model: "gemini-2.5-flash-lite" },
   ];
 
   const apiHost = ["https:", "", "generativelanguage.googleapis.com"].join("/");
@@ -471,15 +472,15 @@ async function syncExcelHiringHackathons() {
 
     if (!rawTitle) continue;
 
-    try {
-      const hashId = crypto
-        .createHash("sha256")
-        .update(`${rawTitle.toLowerCase()}::${companyName.toLowerCase()}`)
-        .digest("hex")
-        .slice(0, 16);
-      const docId = `hiring-${hashId}`;
-      activeDocIds.add(docId);
+    const hashId = crypto
+      .createHash("sha256")
+      .update(`${rawTitle.toLowerCase()}::${companyName.toLowerCase()}`)
+      .digest("hex")
+      .slice(0, 16);
+    const docId = `hiring-${hashId}`;
+    activeDocIds.add(docId);
 
+    try {
       const existingSnap = await db.collection("hackathons").doc(docId).get();
       if (!forceResync && existingSnap.exists) {
         const lastSynced = existingSnap.data()?.lastSyncedAt?.toDate?.();
@@ -596,7 +597,47 @@ async function syncExcelHiringHackathons() {
       );
       syncedCount++;
     } catch (rowErr) {
-      console.warn(`Skipping row "${rawTitle}": ${rowErr.message}`);
+      console.warn(`Fallback used for "${rawTitle}": ${rowErr.message}`);
+      const fallback = buildFallbackFromRow(rawTitle, companyName, "");
+
+      batch.set(
+        db.collection("hackathons").doc(docId),
+        {
+          title: fallback.title,
+          organizer: fallback.organizer,
+          category: "Hiring Hackathon",
+          isHiringHackathon: true,
+          announcementStatus: "not_announced",
+          overallStatus: "not_announced",
+          registrationOpen: false,
+          registrationStartDate: null,
+          registrationEndDate: null,
+          possibleDateWindow: fallback.possibleDateWindow,
+          eligibility: "",
+          hiringOutcome: "",
+          highlights: fallback.highlights,
+          rounds: [],
+          location: "India / Online",
+          mode: "ONLINE",
+          prize: "Full-Time Hiring / PPO Opportunity",
+          prizeValue: 100000,
+          deadline: admin.firestore.Timestamp.fromDate(
+            new Date(Date.now() + 30 * 24 * 60 * 60 * 1000)
+          ),
+          startDate: admin.firestore.Timestamp.fromDate(new Date()),
+          isInternational: false,
+          isRecurring: true,
+          tags: ["Hiring Hackathon", "India", "Expected Soon"],
+          siteUrl: fallback.officialRegistrationUrl,
+          url: fallback.officialRegistrationUrl,
+          registrationUrl: fallback.officialRegistrationUrl,
+          link: fallback.officialRegistrationUrl,
+          posterUrl: hiringPosterUrl,
+          lastSyncedAt: admin.firestore.FieldValue.serverTimestamp(),
+        },
+        { merge: true }
+      );
+      syncedCount++;
     }
 
     if (i < dataRows.length - 1 && rowDelayMs > 0) {
