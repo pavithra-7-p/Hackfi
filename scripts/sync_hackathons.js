@@ -348,12 +348,12 @@ function buildFallbackFromRow(rawTitle, companyName, webContext) {
     registrationStartDate: null,
     registrationEndDate: null,
     registrationOpen: false,
-    possibleDateWindow: "Pending live verification (configure SERPER_API_KEY or TAVILY_API_KEY)",
+    possibleDateWindow: "Dates not announced yet",
     eligibility: "",
     hiringOutcome: "",
     highlights: [
       `Organized by ${organizer}`,
-      discoveredUrl ? `Reference portal: ${discoveredUrl}` : "Official dates not yet verified",
+      discoveredUrl ? `Official portal: ${discoveredUrl}` : "Check official portal for schedule updates",
     ],
     rounds: [],
   };
@@ -370,10 +370,10 @@ async function verifyHiringHackathonLive(rawTitle, companyName, historicalRounds
   const prompt = [
     `Today's exact date is ${todayIso}.`,
     `Analyze the latest 2026–2027 edition of the hiring hackathon "${rawTitle}" organized by "${companyName || "Unknown Organizer"}".`,
-    `Live Web Search Results:\n${webContext || "(No live search API key configured or no snippets returned; do NOT guess exact dates when unverified.)"}`,
+    `Live Web Search Results:\n${webContext || "(No live search snippets returned; do NOT guess exact dates when unverified.)"}`,
     `Historical Cycle Rounds: ${JSON.stringify(historicalRounds)}`,
     "Strict Rules:",
-    "1. Only mark isOfficiallyAnnounced = true when the search results or verified cycle clearly show an active/current/upcoming 2026/2027 edition with concrete dates or official portal details.",
+    "1. Only mark isOfficiallyAnnounced = true when concrete dates or official portal details are present in the search results or verified cycle.",
     "2. If OFFICIALLY ANNOUNCED: set isOfficiallyAnnounced = true, extract exact officialRegistrationUrl, registrationStartDate (YYYY-MM-DD or null), registrationEndDate (YYYY-MM-DD or null), registrationOpen (true/false), eligibility, hiringOutcome, 2 to 4 crisp highlights, and ALL process phases/rounds in chronological order (registration, submission, shortlisting, and hackathon rounds) with ISO dates (YYYY-MM-DD) when known.",
     "3. If NOT OFFICIALLY ANNOUNCED or unverified: set isOfficiallyAnnounced = false, registrationStartDate = null, registrationEndDate = null, registrationOpen = false, provide a realistic possibleDateWindow based on known cycle windows, and list expected stages with null dates when exact dates are not confirmed.",
     '4. Output ONLY raw JSON matching: {"title":"string","organizer":"string","isOfficiallyAnnounced":true,"officialRegistrationUrl":"string or null","registrationStartDate":"YYYY-MM-DD or null","registrationEndDate":"YYYY-MM-DD or null","registrationOpen":true,"possibleDateWindow":"string","eligibility":"string","hiringOutcome":"string","highlights":["string"],"rounds":[{"name":"string","phase":"registration|submission|shortlisting|hackathon_round","startDate":"YYYY-MM-DD or null","endDate":"YYYY-MM-DD or null","details":"string"}]}',
