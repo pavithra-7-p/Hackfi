@@ -209,42 +209,30 @@ async function callGeminiWithFallback(prompt, apiKey) {
   for (const { version, model } of candidates) {
     const endpoint = `${apiHost}/${version}/models/${model}:generateContent?key=${encodeURIComponent(cleanKey)}`;
 
-    let attempt = 0;
-    const maxRetries = 2;
-
-    while (attempt <= maxRetries) {
-      try {
-        const res = await axios.post(
-          endpoint,
-          {
-            contents: [{ parts: [{ text: prompt }] }],
-            tools: [{ google_search: {} }],
-            generationConfig: {
-              temperature: 0.1,
-            },
+    try {
+      const res = await axios.post(
+        endpoint,
+        {
+          contents: [{ parts: [{ text: prompt }] }],
+          tools: [{ google_search: {} }],
+          generationConfig: {
+            temperature: 0.1,
           },
-          { timeout: 35000 }
-        );
-        return res.data?.candidates?.[0]?.content?.parts?.[0]?.text || "{}";
-      } catch (err) {
-        const status = err.response?.status;
-        const apiMsg =
-          err.response?.data?.error?.message || err.message || "Unknown error";
-        lastErr = new Error(`[${model} / ${status || "ERR"}] ${apiMsg}`);
+        },
+        { timeout: 20000 }
+      );
+      return res.data?.candidates?.[0]?.content?.parts?.[0]?.text || "{}";
+    } catch (err) {
+      const status = err.response?.status;
+      const apiMsg =
+        err.response?.data?.error?.message || err.message || "Unknown error";
+      lastErr = new Error(`[${model} / ${status || "ERR"}] ${apiMsg}`);
 
-        if (status === 429 && attempt < maxRetries) {
-          const waitMs = (attempt + 1) * 20000;
-          await sleep(waitMs);
-          attempt++;
-          continue;
-        }
-
-        if (status === 404 || status === 429) {
-          break;
-        }
-
-        throw lastErr;
+      if (status === 404 || status === 429) {
+        continue;
       }
+
+      throw lastErr;
     }
   }
 
@@ -346,6 +334,8 @@ function resolveHiringExcelPath() {
     return process.env.HACKATHONS_EXCEL_PATH;
   }
   const candidates = [
+    path.join(__dirname, "..", "itsnew.xlsx"),
+    path.join(__dirname, "itsnew.xlsx"),
     path.join(__dirname, "..", "assets", "hiringhackathons.xlsx"),
     path.join(__dirname, "assets", "hiringhackathons.xlsx"),
     path.join(__dirname, "hiringhackathons.xlsx"),
@@ -371,7 +361,6 @@ async function syncExcelHiringHackathons() {
     return;
   }
 
-  // Support both 1-column (just Hackathon Name) and multi-column sheets
   const headerKeywords = ["event", "name", "hackathon", "title", "organizer", "company", "domain"];
   let headerRowIdx = -1;
   for (let i = 0; i < Math.min(matrix.length, 5); i++) {
@@ -389,7 +378,7 @@ async function syncExcelHiringHackathons() {
   const dataRows = hasExplicitHeader ? matrix.slice(headerRowIdx + 1) : matrix;
 
   const todayIso = new Date().toISOString().slice(0, 10);
-  const rowDelayMs = Number(process.env.GEMINI_ROW_DELAY_MS || 4500);
+  const rowDelayMs = Number(process.env.GEMINI_ROW_DELAY_MS || 1500);
   const forceResync = process.env.FORCE_RESYNC !== "false";
 
   console.log(`==> Reading ${path.basename(excelPath)} (headerRow=${hasExplicitHeader ? headerRowIdx + 1 : "none"})`);
@@ -547,7 +536,6 @@ async function syncExcelHiringHackathons() {
     }
   }
 
-  // Remove stale hiring-... docs from earlier spreadsheets that are no longer in the Excel file
   if (activeDocIds.size > 0) {
     const existingHiringSnap = await db
       .collection("hackathons")
