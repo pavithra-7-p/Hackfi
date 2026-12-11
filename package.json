@@ -1,0 +1,14 @@
+{
+  "name": "hackfi-sync",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "sync:hiring": "node scripts/sync_hiring_hackathons.js",
+    "sync:hackathons": "node scripts/sync_hackathons.js"
+  },
+  "dependencies": {
+    "axios": "^1.7.9",
+    "firebase-admin": "^13.0.1",
+    "xlsx": "^0.18.5"
+  }
+}
