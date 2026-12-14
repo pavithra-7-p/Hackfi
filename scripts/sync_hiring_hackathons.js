@@ -194,11 +194,46 @@ const CURATED_HIRING_ITEMS = [
   },
 ];
 
+async function pruneStaleHiringDocs(db, activeIds) {
+  const snap = await db
+    .collection('hackathons')
+    .where('isHiringHackathon', '==', true)
+    .get();
+
+  let deleted = 0;
+  let batch = db.batch();
+  let ops = 0;
+
+  for (const doc of snap.docs) {
+    if (!activeIds.has(doc.id)) {
+      batch.delete(doc.ref);
+      deleted++;
+      ops++;
+      if (ops >= 400) {
+        await batch.commit();
+        batch = db.batch();
+        ops = 0;
+      }
+    }
+  }
+
+  if (ops > 0) {
+    await batch.commit();
+  }
+
+  console.log(`Pruned ${deleted} stale/duplicate hiring hackathon document(s).`);
+}
+
 async function seedHiringHackathons() {
   const app = initFirebaseAdmin();
   const db = admin.firestore(app);
-  const batch = db.batch();
 
+  // 1. Remove all old/duplicate/closed hiring documents not in CURATED_HIRING_ITEMS
+  const activeIds = new Set(CURATED_HIRING_ITEMS.map((item) => item.id));
+  await pruneStaleHiringDocs(db, activeIds);
+
+  // 2. Upsert the verified hiring records
+  const batch = db.batch();
   for (const item of CURATED_HIRING_ITEMS) {
     const { id, ...payload } = item;
     const ref = db.collection('hackathons').doc(id);
