@@ -95,6 +95,53 @@ function fetchJson(url) {
   });
 }
 
+function fetchText(url) {
+  return new Promise((resolve, reject) => {
+    https
+      .get(
+        url,
+        {
+          headers: {
+            'User-Agent': 'HackFi-SyncBot/1.0',
+            Accept: 'text/html,application/xhtml+xml',
+          },
+        },
+        (res) => {
+          if (
+            res.statusCode >= 300 &&
+            res.statusCode < 400 &&
+            res.headers.location
+          ) {
+            return resolve(fetchText(res.headers.location));
+          }
+          if (res.statusCode !== 200) {
+            return reject(new Error(`HTTP ${res.statusCode} for ${url}`));
+          }
+          let body = '';
+          res.on('data', (chunk) => {
+            body += chunk;
+          });
+          res.on('end', () => resolve(body));
+        }
+      )
+      .on('error', reject);
+  });
+}
+
+async function resolveOfficialSiteFromDevpost(devpostUrl) {
+  if (!devpostUrl) return '';
+  try {
+    const html = await fetchText(devpostUrl);
+    const match = html.match(
+      /<a[^>]+href=["'](https?:\/\/[^"']+)["'][^>]*>\s*(?:<[^>]+>\s*)*(?:Visit\s+website|Official\s+Website|Register\s+on\s+official)/i
+    );
+    if (match && match[1] && !match[1].toLowerCase().includes('devpost.com')) {
+      return match[1].trim();
+    }
+  } catch (_) {}
+  return devpostUrl;
+}
+
 async function fetchOpenDevpostHackathons(maxPages = 3) {
   const results = [];
   const now = new Date();
@@ -139,6 +186,13 @@ async function fetchOpenDevpostHackathons(maxPages = 3) {
         ? h.themes.map((t) => String(t.name || '').trim()).filter(Boolean)
         : [];
 
+      const devpostUrl = String(h.url || '').trim();
+      const explicitExternal = String(h.external_url || '').trim();
+      const officialSite =
+        explicitExternal && !explicitExternal.toLowerCase().includes('devpost.com')
+          ? explicitExternal
+          : await resolveOfficialSiteFromDevpost(devpostUrl);
+
       results.push({
         id,
         title,
@@ -150,7 +204,9 @@ async function fetchOpenDevpostHackathons(maxPages = 3) {
           Number.isNaN(parsedStart.getTime()) ? now : parsedStart
         ),
         deadline: admin.firestore.Timestamp.fromDate(parsedEnd),
-        siteUrl: String(h.url || '').trim(),
+        siteUrl: officialSite,
+        officialRegistrationUrl: officialSite,
+        devpostUrl,
         posterUrl: h.thumbnail_url
           ? (String(h.thumbnail_url).startsWith('//')
               ? `https:${h.thumbnail_url}`
