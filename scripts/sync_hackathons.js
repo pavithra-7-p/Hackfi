@@ -132,13 +132,46 @@ async function resolveOfficialSiteFromDevpost(devpostUrl) {
   if (!devpostUrl) return '';
   try {
     const html = await fetchText(devpostUrl);
-    const match = html.match(
-      /<a[^>]+href=["'](https?:\/\/[^"']+)["'][^>]*>\s*(?:<[^>]+>\s*)*(?:Visit\s+website|Official\s+Website|Register\s+on\s+official)/i
+
+    const visitMatch = html.match(
+      /<a[^>]+href=["'](https?:\/\/[^"']+)["'][^>]*>[\s\S]{0,120}?(?:Visit\s+website|Official\s+Website|Register\s+Here|Apply\s+Now)/i
     );
-    if (match && match[1] && !match[1].toLowerCase().includes('devpost.com')) {
-      return match[1].trim();
+    if (visitMatch && visitMatch[1]) {
+      const candidate = visitMatch[1].trim();
+      if (!candidate.toLowerCase().includes('devpost.com')) {
+        return candidate;
+      }
+    }
+
+    const linkRegex = /<a[^>]+href=["'](https?:\/\/[^"']+)["'][^>]*>/gi;
+    const blockedHosts = [
+      'devpost.com',
+      'twitter.com',
+      'x.com',
+      'facebook.com',
+      'instagram.com',
+      'linkedin.com',
+      'youtube.com',
+      'discord.gg',
+      'discord.com',
+      't.me',
+      'github.com',
+      'google.com',
+      'googletagmanager.com',
+    ];
+
+    let m;
+    while ((m = linkRegex.exec(html)) !== null) {
+      const href = m[1].trim();
+      try {
+        const host = new URL(href).hostname.toLowerCase();
+        if (!blockedHosts.some((b) => host === b || host.endsWith(`.${b}`))) {
+          return href;
+        }
+      } catch (_) {}
     }
   } catch (_) {}
+
   return devpostUrl;
 }
 
